@@ -9,7 +9,7 @@
  * 見方は川﨑部長の試作の工程一覧（index.html rowHtml）と同じ。
  * 2段目：札を押すと、工程の大きい画面（ProcPanel・画面に重ねる）が開き、開始・完了・作業を押せる。
  * 品目（管理番号）を押すと、工程カード（ProcCards・エムネットと同じ並び）が開く（2026-11-22）。
- *   行の左のチェックで選んだ品目の「今の工程」を、まとめて完了にできる。
+ *   行の左のチェックで選んだ品目の、まだの工程を「外注工程・社内工程・出荷工程」の種類ごとにまとめて完了にできる（2026-12-01）。
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
@@ -45,6 +45,15 @@ function curOf(it: BoardItem): BoardProc | null {
   return isDone(it) ? null : (it.procs.find((p) => !p.done_at) ?? null);
 }
 const dateOnly = (s: string) => s.slice(0, 10);
+
+/** チェックでまとめて完了する工程の種類（2026-12-01 川﨑部長） */
+type BulkKind = "out" | "in" | "ship";
+const BULK_LABEL: Record<BulkKind, string> = { out: "外注工程", in: "社内工程", ship: "出荷工程" };
+const BULK_HINT: Record<BulkKind, string> = {
+  out: "まだの外注の工程（材料発注・アルマイトなど）を全部完了",
+  in: "まだの社内の工程（L1・L2・MC1・MC2・検査・バリ取りなど）を全部完了",
+  ship: "出荷の工程を、残りの数・今日の日付で出荷して完了",
+};
 
 function loadFilters() {
   try {
@@ -341,22 +350,31 @@ export default function BoardView() {
     await send([{ op: "done", pid: p.id, qty, ng: Number(ng) > 0 ? ng : "", why: p.defect_reason }], `${p.name}を完了にしました`);
   };
 
-  // まとめて完了：選んだ品目の「今の工程」を、品目の数量で完了にする（出荷の工程は残りの数で出荷を記録）
-  const bulk = async () => {
-    const targets = rows
-      .filter((it) => sel.has(it.id))
-      .map((it) => ({ it, c: curOf(it) }))
-      .filter((x): x is { it: BoardItem; c: BoardProc } => !!x.c);
+  // まとめて完了（2026-12-01 川﨑部長：外注・社内・出荷の3つに分ける）
+  // チェックした品目の、まだの工程のうち選んだ種類を全部、品目の数量で完了にする。
+  //   外注＝社内外注が「外注」の工程／出荷＝出荷の工程（残りの数で出荷を記録）／社内＝それ以外（L1・L2・MC1・検査・バリ取りなど）
+  const kindOf = (it: BoardItem, p: BoardProc): BulkKind =>
+    stockRole(it.kubun, it.procs)?.ship === p.id ? "ship" : p.in_out === "外注" ? "out" : "in";
+  const selItems = rows.filter((it) => sel.has(it.id) && curOf(it));
+  const bulkTargets = (k: BulkKind) => selItems.flatMap((it) => it.procs.filter((p) => !p.done_at && kindOf(it, p) === k).map((p) => ({ it, p })));
+  const bulkCount = { out: bulkTargets("out").length, in: bulkTargets("in").length, ship: bulkTargets("ship").length };
+  const bulk = async (k: BulkKind) => {
+    const targets = bulkTargets(k);
     if (!targets.length) return;
-    const lines = targets.slice(0, 15).map((x) => `・${x.it.mgmt_no} ${x.it.drawing_no}：${x.c.name}`);
-    const more = targets.length > 15 ? "\n…" : "";
-    if (!confirm(`${targets.length}件の「今の工程」を完了にします（数は品目の数量）。\n${lines.join("\n")}${more}\nよろしいですか？`)) return;
-    const acts: Act[] = targets.map(({ it, c }) => {
-      const isShip = stockRole(it.kubun, it.procs)?.ship === c.id;
-      const qty = isShip ? String(Math.max(0, (Number(it.qty) || 0) - c.shipped)) : c.done_qty || it.qty || "0";
-      return { op: "done", pid: c.id, qty, ng: c.defect_qty, why: c.defect_reason, ...(isShip ? { ship: { ship_date: todayJst() } } : {}) };
+    const nItems = new Set(targets.map((x) => x.it.id)).size;
+    const lines = targets.slice(0, 20).map((x) => `・${x.it.mgmt_no} ${x.it.drawing_no}：${x.p.name}`);
+    const more = targets.length > 20 ? `\n…ほか${targets.length - 20}件` : "";
+    const note =
+      k === "ship"
+        ? "出荷の数は残りの数・出荷日は今日。出荷すると、その案件は「納品済み」になります（ほかの工程が残っていても）。"
+        : "数は品目の数量・完了日は今の時刻。";
+    if (!confirm(`${nItems}案件の「${BULK_LABEL[k]}」${targets.length}工程を完了にします。\n${note}\n${lines.join("\n")}${more}\nよろしいですか？`)) return;
+    const acts: Act[] = targets.map(({ it, p }) => {
+      const isShip = k === "ship";
+      const qty = isShip ? String(Math.max(0, (Number(it.qty) || 0) - p.shipped)) : p.done_qty || it.qty || "0";
+      return { op: "done", pid: p.id, qty, ng: p.defect_qty, why: p.defect_reason, ...(isShip ? { ship: { ship_date: todayJst() } } : {}) };
     });
-    if (await send(acts, `${targets.length}件を完了にしました`)) setSel(new Set());
+    if (await send(acts, `${nItems}案件の${BULK_LABEL[k]}（${targets.length}工程）を完了にしました`)) setSel(new Set());
   };
 
   // 記入漏れのまとめて完了：まだの工程（出荷の工程はのぞく）を札で選ぶ。札を押すと、その品目の手前のまだの工程も一緒に選ぶ。
@@ -634,9 +652,18 @@ export default function BoardView() {
       {sel.size > 0 && (
         <div className="sticky bottom-0 mt-4 flex flex-wrap items-center gap-4 border-t border-line bg-white py-4">
           <p className="text-base">{sel.size}件を選んでいます</p>
-          <button type="button" onClick={bulk} className="min-h-11 rounded-lg bg-accent px-8 text-base font-bold text-white">
-            今の工程をまとめて完了
-          </button>
+          {(["out", "in", "ship"] as BulkKind[]).map((k) => (
+            <button
+              key={k}
+              type="button"
+              onClick={() => bulk(k)}
+              disabled={!bulkCount[k]}
+              className="min-h-11 rounded-lg bg-accent px-6 text-base font-bold text-white disabled:opacity-50"
+              title={BULK_HINT[k]}
+            >
+              {BULK_LABEL[k]}をまとめて完了（{bulkCount[k]}工程）
+            </button>
+          ))}
           <button type="button" onClick={() => setSel(new Set())} className="min-h-11 rounded-lg border border-accent bg-white px-4 text-base font-bold text-accent">
             選ぶのをやめる
           </button>
@@ -745,7 +772,7 @@ function ItemRowView({
       >
         <div className="flex min-w-0 gap-2 lg:w-80 lg:shrink-0">
         {cur && !pickMode ? (
-          <label className="flex min-h-11 min-w-11 shrink-0 items-start justify-center pt-1" title="今の工程をまとめて完了するときに選ぶ">
+          <label className="flex min-h-11 min-w-11 shrink-0 items-start justify-center pt-1" title="外注工程・社内工程・出荷工程をまとめて完了するときに選ぶ">
             <input type="checkbox" checked={checked} onChange={(e) => onCheck(e.target.checked)} className="h-5 w-5" aria-label={`${it.mgmt_no}を選ぶ`} />
           </label>
         ) : (
