@@ -10,6 +10,7 @@
  * 2段目：札を押すと、工程の大きい画面（ProcPanel・画面に重ねる）が開き、開始・完了・作業を押せる。
  * 品目（管理番号）を押すと、工程カード（ProcCards・エムネットと同じ並び）が開く（2026-11-22）。
  *   行の左のチェックで選んだ品目の、まだの工程を「外注工程・社内工程・出荷工程」の種類ごとにまとめて完了にできる（2026-12-01）。
+ *   同じチェックで「選んだ○件をガントで見る」も押せる（2026-12-01。ガントの /gantt?items=ID,ID で選んだ品目だけを出す）。
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
@@ -664,6 +665,14 @@ export default function BoardView() {
               {BULK_LABEL[k]}をまとめて完了（{bulkCount[k]}工程）
             </button>
           ))}
+          {/* 選んだ品目だけのガントを開く（2026-12-01。ガントの「選んだ品目」に入った形で開く） */}
+          {/* Link（画面の中の切り替え）だと、ガントが開いた時点でまだアドレスが変わっていないことがあるので、ふつうに開き直す */}
+          <a
+            href={`/gantt?items=${[...sel].map(encodeURIComponent).join(",")}`}
+            className="flex min-h-11 items-center rounded-lg border border-accent bg-white px-4 text-base font-bold text-accent"
+          >
+            📊 選んだ{sel.size}件をガントで見る
+          </a>
           <button type="button" onClick={() => setSel(new Set())} className="min-h-11 rounded-lg border border-accent bg-white px-4 text-base font-bold text-accent">
             選ぶのをやめる
           </button>
@@ -772,7 +781,7 @@ function ItemRowView({
       >
         <div className="flex min-w-0 gap-2 lg:w-80 lg:shrink-0">
         {cur && !pickMode ? (
-          <label className="flex min-h-11 min-w-11 shrink-0 items-start justify-center pt-1" title="外注工程・社内工程・出荷工程をまとめて完了するときに選ぶ">
+          <label className="flex min-h-11 min-w-11 shrink-0 items-start justify-center pt-1" title="外注工程・社内工程・出荷工程をまとめて完了する・選んだ品目をガントで見るときに選ぶ">
             <input type="checkbox" checked={checked} onChange={(e) => onCheck(e.target.checked)} className="h-5 w-5" aria-label={`${it.mgmt_no}を選ぶ`} />
           </label>
         ) : (

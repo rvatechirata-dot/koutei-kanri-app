@@ -17,6 +17,10 @@
  *   引っぱった日数はカレンダーの日数（見えている升目どおり）。放すとすぐ保存し、「元に戻す」で戻せる。引っぱっている途中の Esc でやめる。
  * 元に戻す・やり直す（2026-11-11〜 画面を開いている間は何回でも）：保存した予定の変更を、新しい方から順に戻す・戻したものをもう一度する
  *   （ほかの人が間に変えていたら、サーバーが断り、その1回分は捨てる）。新しく動かすと、やり直すの方は消える。
+ * 自由に選んだ品目（2026-12-01 川﨑部長「検索に引っかかった案件しか入らない」）：行の左の「＋入れる」で品目を足し、上の札の ✕ で外す。
+ *   「選んだ品目だけ」と「全部」を切り替える。選んだ品目は期間・予定の有無・納品済みに関係なく出す。
+ *   選んだ品目だけのとき、さがす欄に入れると下に候補（期間で絞らない・50件まで）が出る。選んだ品目はアドレスの ?items= に入れる。
+ *   工程一覧でチェックした品目の「ガントで見る」からも、この形で開く。
  * （2026-11-11 夕方まであった「前の工程もずらす」「後ろの工程もずらす」の2つは、向きで決める上の1つにまとめた）
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -169,6 +173,19 @@ const toInt = (v: string) => {
   return Number.isInteger(n) ? n : 0;
 };
 
+/** 「選んだ品目だけ」のときに、さがした結果として下に並べる候補の上限 */
+const CAND_MAX = 50;
+/** アドレスの ?items=ID,ID から、選んだ品目のIDを読む（同じIDは1つに） */
+const readPickUrl = (): string[] => {
+  if (typeof window === "undefined") return [];
+  try {
+    const v = new URLSearchParams(window.location.search).get("items") ?? "";
+    return [...new Set(v.split(",").map((x) => x.trim()).filter(Boolean))];
+  } catch {
+    return [];
+  }
+};
+
 export default function GanttView() {
   const today = todayJst();
   const [board, setBoard] = useState<(Board & { me: Me }) | null>(null);
@@ -177,6 +194,33 @@ export default function GanttView() {
   const [start, setStart] = useState(() => addDays(today, -3));
   const [q, setQ] = useState("");
   const [noPlan, setNoPlan] = useState(false);
+  /**
+   * 自由に選んだ品目（2026-12-01 川﨑部長「検索に引っかかった案件しか入らない」）。品目のIDを選んだ順に持つ。
+   * アドレスの ?items=ID,ID に入れる（ブックマーク・LINE WORKS で同じ組み合わせを開ける。工程一覧の「ガントで見る」もここへ来る）。
+   * only＝「選んだ品目だけ」を見ているか。アドレスに品目が入っていれば、開いた直後から選んだ品目だけ。
+   */
+  const [pick, setPick] = useState<string[]>(readPickUrl);
+  const [only, setOnly] = useState(() => readPickUrl().length > 0);
+  const pickSet = useMemo(() => new Set(pick), [pick]);
+  const togglePick = (id: string) => {
+    const n = pickSet.has(id) ? pick.filter((x) => x !== id) : [...pick, id];
+    setPick(n);
+    if (!n.length) setOnly(false);
+  };
+  useEffect(() => {
+    try {
+      const u = new URL(window.location.href);
+      u.searchParams.delete("items");
+      // 区切りの「,」を %2C にしない（アドレスを見て分かるように）
+      const rest = u.searchParams.toString();
+      const items = pick.length ? `items=${pick.map(encodeURIComponent).join(",")}` : "";
+      const qs = [rest, items].filter(Boolean).join("&");
+      const url = u.pathname + (qs ? `?${qs}` : "") + u.hash;
+      if (url !== window.location.pathname + window.location.search + window.location.hash) window.history.replaceState(window.history.state, "", url);
+    } catch {
+      // 書き換えられなくても選ぶのは動く
+    }
+  }, [pick]);
   const [edit, setEdit] = useState<{ it: BoardItem; p: BoardProc } | null>(null);
   const [msg, setMsg] = useState<{ text: string; bad?: boolean } | null>(null);
   /** 複数選んだ棒（工程ID） */
@@ -432,20 +476,54 @@ export default function GanttView() {
     await sendPlan(redo.changes, redo.label, "redo");
   };
 
-  const rows = useMemo(() => {
+  /**
+   * 出す行。cand＝「選んだ品目だけ」のときに、さがした結果として下に並べる候補（＋で入れる）。
+   * さがす欄はスペースで区切ると重ねて絞る（工程一覧と同じ。2026-12-01）。
+   * 「選んだ品目だけ」のときは、選んだ品目を期間・予定の有無・納品済みに関係なく必ず出す（入れたのに出ない、で迷わないように）。
+   * 候補も期間で絞らない（予定がまだ先・後の品目も入れられるように）。
+   */
+  const rows = useMemo((): { it: BoardItem; cand: boolean }[] => {
     if (!board) return [];
-    const k = q.trim().toLowerCase();
+    const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
     const end = days[days.length - 1];
-    return board.items
+    const byDue = (a: BoardItem, b: BoardItem) => (a.final_due || "9999").localeCompare(b.final_due || "9999");
+    const live = board.items
       .filter((it) => it.hidden !== "1" && it.case_hidden !== "1" && !isItemDone(it.kubun, it.procs))
-      .filter((it) => !k || [it.mgmt_no, it.drawing_no, it.name, it.customer].join(" ").toLowerCase().includes(k))
+      .filter((it) => {
+        const text = [it.mgmt_no, it.drawing_no, it.name, it.customer].join(" ").toLowerCase();
+        return words.every((w) => text.includes(w));
+      });
+    if (only) {
+      const byId = new Map(board.items.map((it) => [it.id, it]));
+      const picked = pick.map((id) => byId.get(id)).filter((it): it is BoardItem => !!it).sort(byDue);
+      const cands = words.length ? live.filter((it) => !pickSet.has(it.id)).sort(byDue).slice(0, CAND_MAX) : [];
+      return [...picked.map((it) => ({ it, cand: false })), ...cands.map((it) => ({ it, cand: true }))];
+    }
+    return live
       .filter((it) => {
         const ds = it.procs.flatMap((p) => [p.plan_start, p.due].filter(Boolean).map((x) => x.slice(0, 10)));
         if (!ds.length) return noPlan;
         return ds.some((d) => d >= start && d <= end) || (Math.min(...ds.map(toUtc)) < toUtc(start) && Math.max(...ds.map(toUtc)) > toUtc(end));
       })
-      .sort((a, b) => (a.final_due || "9999").localeCompare(b.final_due || "9999"));
-  }, [board, q, noPlan, days, start]);
+      .sort(byDue)
+      .map((it) => ({ it, cand: false }));
+  }, [board, q, noPlan, days, start, only, pick, pickSet]);
+  const candN = rows.filter((r) => r.cand).length;
+  /** 選んだ品目（見つかったもの）。見つからないもの＝ごみ箱に入れた・消えた品目 */
+  const pickedItems = useMemo(() => {
+    if (!board) return [];
+    const byId = new Map(board.items.map((it) => [it.id, it]));
+    return pick.map((id) => byId.get(id)).filter((it): it is BoardItem => !!it);
+  }, [board, pick]);
+  const lost = board ? pick.length - pickedItems.length : 0;
+  const copyUrl = async () => {
+    try {
+      await navigator.clipboard.writeText(window.location.href);
+      setMsg({ text: "このガントのアドレスをコピーしました。ブックマークや LINE WORKS に貼ると、同じ品目の組み合わせで開けます。" });
+    } catch {
+      setMsg({ text: "コピーできませんでした。ブラウザの上のアドレスを選んでコピーしてください。", bad: true });
+    }
+  };
 
   // 枠の高さ＝画面の高さ − 枠より上の分（ページのいちばん上にいるとき、枠がちょうど画面の下の端まで）。まとめて動かす帯が出ているときはその分あける
   useEffect(() => {
@@ -501,14 +579,75 @@ export default function GanttView() {
           </button>
         </div>
         <label className="flex flex-col gap-2 text-sm">
-          さがす（管理番号・図面番号・品名・顧客）
+          さがす（管理番号・図面番号・品名・顧客。スペースで重ねて絞る）
           <input value={q} onChange={(e) => setQ(e.target.value)} className="min-h-11 w-64 rounded border border-ink-sub bg-white px-2 text-base" />
         </label>
-        <label className="flex min-h-11 items-center gap-2 text-base">
-          <input type="checkbox" checked={noPlan} onChange={(e) => setNoPlan(e.target.checked)} className="h-5 w-5" />
-          予定の無い品目も出す
-        </label>
+        {!only && (
+          <label className="flex min-h-11 items-center gap-2 text-base">
+            <input type="checkbox" checked={noPlan} onChange={(e) => setNoPlan(e.target.checked)} className="h-5 w-5" />
+            予定の無い品目も出す
+          </label>
+        )}
       </div>
+      {/* 自由に選んだ品目（2026-12-01）。行の「＋入れる」で足し、札の ✕ で外す */}
+      {pick.length > 0 && (
+        <div className="mt-2 rounded-lg border-2 border-accent bg-white p-4" role="region" aria-label="選んだ品目">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setOnly(true)}
+              aria-pressed={only}
+              className={`min-h-11 rounded-lg border px-4 text-base ${only ? "border-accent bg-accent font-bold text-white" : "border-accent bg-white text-accent"}`}
+            >
+              選んだ品目だけ（{pickedItems.length}）
+            </button>
+            <button
+              type="button"
+              onClick={() => setOnly(false)}
+              aria-pressed={!only}
+              className={`min-h-11 rounded-lg border px-4 text-base ${!only ? "border-accent bg-accent font-bold text-white" : "border-accent bg-white text-accent"}`}
+            >
+              全部
+            </button>
+            <button type="button" onClick={copyUrl} className={SUB}>
+              この組み合わせのアドレスをコピー
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (!confirm(`選んだ品目${pick.length}件を全部外します。よろしいですか？（予定は変わりません）`)) return;
+                setPick([]);
+                setOnly(false);
+              }}
+              className={SUB}
+            >
+              選んだのを全部外す
+            </button>
+          </div>
+          <ul className="mt-2 flex flex-wrap gap-2">
+            {pickedItems.map((it) => (
+              <li key={it.id} className="flex items-center gap-1 rounded-full border border-accent bg-[#EAF1FB] py-1 pr-1 pl-3 text-base">
+                <span className="font-bold">{it.mgmt_no}</span>
+                <span className="text-sm text-ink-sub">{it.drawing_no}</span>
+                <button
+                  type="button"
+                  onClick={() => togglePick(it.id)}
+                  aria-label={`${it.mgmt_no}を外す`}
+                  className="flex min-h-11 min-w-11 items-center justify-center rounded-full font-bold text-accent hover:bg-white"
+                >
+                  ✕
+                </button>
+              </li>
+            ))}
+          </ul>
+          {lost > 0 && <p className="mt-2 text-sm text-danger">見つからない品目が{lost}件あります（ごみ箱に入れたか、消えた品目です）。</p>}
+          <p className="mt-2 text-sm text-ink-sub">
+            {only
+              ? "選んだ品目は、期間や納品済みに関係なく出します。さがす欄に入れると、下に候補が出ます（＋入れる で足す）。"
+              : "「選んだ品目だけ」を押すと、選んだ品目だけのガントになります。"}
+          </p>
+        </div>
+      )}
       {admin && (
         <div className="mt-2 flex flex-wrap items-center gap-2">
           <button
@@ -588,7 +727,8 @@ export default function GanttView() {
         {admin
           ? "棒を押すと予定を直せます。パソコンのマウスなら棒を左右に引っぱっても動きます（右の端をつかむと納期だけ）。何本かまとめて動かすときは、Ctrl（か Shift）を押しながら押すか、「複数選ぶ」を入れて押します（前へは −3 のように入れます）。"
           : "予定を直せるのは管理者だけです。"}{" "}
-        {rows.length}件
+        {pick.length === 0 && "見たい品目だけを並べるときは、行の左の「＋入れる」を押します。"}{" "}
+        {only ? `選んだ品目 ${rows.length - candN}件${q.trim() ? `・候補 ${candN}件${candN >= CAND_MAX ? `（先頭${CAND_MAX}件）` : ""}` : ""}` : `${rows.length}件`}
       </p>
 
       <div ref={boxRef} className="mt-2 overflow-auto overscroll-contain rounded border border-line" style={{ height: boxH }}>
@@ -610,11 +750,19 @@ export default function GanttView() {
               </div>
             ))}
           </div>
-          {rows.length === 0 && <p className="p-4 text-base text-ink-sub">この期間に予定のある品目がありません。</p>}
-          {rows.map((it) => (
+          {rows.length === 0 && <p className="p-4 text-base text-ink-sub">{only ? "選んだ品目がありません。" : "この期間に予定のある品目がありません。"}</p>}
+          {rows.map(({ it, cand }, i) => (
+            <div key={it.id}>
+              {cand && !rows[i - 1]?.cand && (
+                <p className="sticky left-0 border-b border-line bg-card px-2 py-1 text-sm font-bold" style={{ width: LEFT_W }}>
+                  さがした結果（＋入れる で足す）
+                </p>
+              )}
             <GRow
-              key={it.id}
               it={it}
+              picked={pickSet.has(it.id)}
+              cand={cand}
+              onTogglePick={() => togglePick(it.id)}
               days={days}
               today={today}
               isOff={isOff}
@@ -632,6 +780,7 @@ export default function GanttView() {
                 setEdit({ it, p });
               }}
             />
+            </div>
           ))}
         </div>
       </div>
@@ -665,6 +814,9 @@ export default function GanttView() {
 
 function GRow({
   it,
+  picked,
+  cand,
+  onTogglePick,
   days,
   today,
   isOff,
@@ -675,6 +827,9 @@ function GRow({
   onPick,
 }: {
   it: BoardItem;
+  picked: boolean;
+  cand: boolean;
+  onTogglePick: () => void;
   days: string[];
   today: string;
   isOff: (d: string) => boolean;
@@ -707,22 +862,38 @@ function GRow({
       lane.set(p.id, k);
     });
   const h = Math.max(1, ends.length) * 40 + 8;
+  const done = isItemDone(it.kubun, it.procs);
   return (
     <div className="flex border-b border-line">
       {/* 品目の欄（横に動かしても左に残す） */}
-      <div className="sticky left-0 z-20 shrink-0 border-r border-line bg-white px-2 py-1" style={{ width: LEFT_W }}>
-        <p className="text-base font-bold">{it.mgmt_no}</p>
-        <p className="text-sm text-ink-sub">
-          {it.drawing_no} {it.name}
-          {it.final_due && `・納期 ${it.final_due.slice(0, 10)}`}
-        </p>
+      <div className={`sticky left-0 z-20 flex shrink-0 items-start gap-1 border-r border-line px-2 py-1 ${cand ? "bg-card" : "bg-white"}`} style={{ width: LEFT_W }}>
+        <div className="min-w-0 flex-1">
+          <p className="text-base font-bold">{it.mgmt_no}</p>
+          <p className="text-sm text-ink-sub">
+            {it.drawing_no} {it.name}
+            {it.final_due && `・納期 ${it.final_due.slice(0, 10)}`}
+            {done && "・納品済み"}
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={onTogglePick}
+          aria-pressed={picked}
+          aria-label={`${it.mgmt_no}を選んだ品目に入れる`}
+          title={picked ? "選んだ品目から外す" : "選んだ品目に入れる（選んだ品目だけのガントにできます）"}
+          className={`min-h-11 shrink-0 rounded-lg border px-2 text-sm font-bold ${picked ? "border-accent bg-accent text-white" : "border-accent bg-white text-accent"}`}
+        >
+          {picked ? "✓入れた" : "＋入れる"}
+        </button>
       </div>
       <div className="relative shrink-0" style={{ width: days.length * DAY_W, height: h }}>
         {days.map((d, i) =>
           isOff(d) ? <div key={d} className="absolute top-0 bottom-0 bg-card" style={{ left: i * DAY_W, width: DAY_W }} /> : null
         )}
         {today >= first && today <= last && <div className="absolute top-0 bottom-0 w-0.5 bg-accent" style={{ left: diffDays(first, today) * DAY_W + DAY_W / 2 }} aria-hidden />}
-        {procs.length === 0 && <p className="absolute top-2 left-2 text-sm text-ink-sub">予定なし</p>}
+        {procs.length === 0 && (
+          <p className="sticky left-2 top-2 inline-block pt-2 pl-2 text-sm text-ink-sub">{it.procs.some((p) => p.plan_start || p.due) ? "この期間の予定なし" : "予定なし"}</p>
+        )}
         {procs.map((p) => {
           const k = lane.get(p.id) ?? 0;
           const s = (p.plan_start || p.due).slice(0, 10);
