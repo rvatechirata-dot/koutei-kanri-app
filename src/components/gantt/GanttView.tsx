@@ -532,7 +532,15 @@ export default function GanttView() {
       if (!el) return;
       const top = el.getBoundingClientRect().top + window.scrollY;
       // 枠より下にあるもの（版の表示・下のあきなど）の高さも引いて、ページ全体は縦に動かないようにする
-      const below = Math.max(0, document.documentElement.scrollHeight - (top + el.offsetHeight));
+      // （2026-12-01）ページ全体の高さは body が画面の高さ以上に広がるため使わず、ページに並んでいる物（固定の物はのぞく）の一番下で測る
+      const boxBottom = el.getBoundingClientRect().bottom;
+      const last = Math.max(
+        boxBottom,
+        ...[...document.body.children]
+          .filter((c) => !["fixed", "absolute"].includes(getComputedStyle(c).position))
+          .map((c) => c.getBoundingClientRect().bottom)
+      );
+      const below = Math.max(0, last - boxBottom);
       setBoxH(Math.max(320, window.innerHeight - top - below - (sel.size ? 200 : 0)));
     };
     fit();
@@ -542,18 +550,20 @@ export default function GanttView() {
 
   if (!board) return <p className="py-8 text-base text-ink-sub">{msg?.text || "読み込み中…"}</p>;
   const admin = board.me.admin;
-  const SUB = "min-h-11 rounded-lg border border-accent bg-white px-4 text-base font-bold text-accent";
+  const SUB = "min-h-11 rounded-lg border border-accent bg-white px-3 text-base font-bold text-accent";
   const width = LEFT_W + span * DAY_W;
 
   return (
-    <div className={sel.size ? "pb-48" : ""}>
-      <h1 className="text-2xl font-bold">ガント（予定）</h1>
+    // 2026-12-01 川﨑部長「ガントの縦の窓が狭い」：上の帯を1段に詰め（見出しも帯の中・さがす欄の説明は欄の中・使い方は畳む）、
+    // 横は画面の幅いっぱいまで広げる（ほかの画面の最大幅 96rem を超えてよい。左右に 1.5rem あける）
+    <div className={`mx-[calc(50%-50vw+1.5rem)] ${sel.size ? "pb-48" : ""}`}>
       {msg && (
-        <p role="status" className={`mt-2 whitespace-pre-wrap rounded border bg-white p-2 text-base ${msg.bad ? "border-danger text-danger" : "border-ok"}`}>
+        <p role="status" className={`mb-2 whitespace-pre-wrap rounded border bg-white p-2 text-base ${msg.bad ? "border-danger text-danger" : "border-ok"}`}>
           {msg.text}
         </p>
       )}
-      <div className="mt-4 flex flex-wrap items-end gap-4 rounded-lg bg-card p-4">
+      <div className="flex flex-wrap items-center gap-1.5 rounded-lg bg-card px-2 py-1">
+        <h1 className="mr-1 text-xl font-bold">ガント</h1>
         <div className="flex gap-2">
           {SPANS.map(([n, label]) => (
             <button
@@ -561,7 +571,7 @@ export default function GanttView() {
               type="button"
               onClick={() => setSpan(n)}
               aria-pressed={span === n}
-              className={`min-h-11 rounded-lg border px-4 text-base ${span === n ? "border-accent bg-accent font-bold text-white" : "border-accent bg-white text-accent"}`}
+              className={`min-h-11 rounded-lg border px-3 text-base ${span === n ? "border-accent bg-accent font-bold text-white" : "border-accent bg-white text-accent"}`}
             >
               {label}
             </button>
@@ -578,20 +588,81 @@ export default function GanttView() {
             1週 →
           </button>
         </div>
-        <label className="flex flex-col gap-2 text-sm">
-          さがす（管理番号・図面番号・品名・顧客。スペースで重ねて絞る）
-          <input value={q} onChange={(e) => setQ(e.target.value)} className="min-h-11 w-64 rounded border border-ink-sub bg-white px-2 text-base" />
+        <label className="flex items-center gap-2 text-base">
+          さがす
+          <input
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            placeholder="管理番号・図面・品名・顧客"
+            title="管理番号・図面番号・品名・顧客。スペースで区切ると重ねて絞る"
+            className="min-h-11 w-64 max-w-full rounded border border-ink-sub bg-white px-2 text-base"
+          />
         </label>
         {!only && (
-          <label className="flex min-h-11 items-center gap-2 text-base">
+          <label className="flex min-h-11 items-center gap-2 text-base" title="開始予定も納期も入っていない品目も出します">
             <input type="checkbox" checked={noPlan} onChange={(e) => setNoPlan(e.target.checked)} className="h-5 w-5" />
-            予定の無い品目も出す
+            予定なしも出す
           </label>
         )}
+        {/* 管理者の道具・件数・使い方（畳んである）も同じ段に（画面が狭ければ折り返す） */}
+      {admin && (
+        <>
+          <button
+            type="button"
+            onClick={() => setSelMode(!selMode)}
+            aria-pressed={selMode}
+            className={`min-h-11 rounded-lg border px-3 text-base font-bold ${selMode ? "border-accent bg-accent text-white" : "border-accent bg-white text-accent"}`}
+          >
+            {selMode ? "☑ 複数選ぶ：オン" : "☐ 複数選ぶ"}
+          </button>
+          <button type="button" disabled={!undo || busy} onClick={doUndo} title={undo ? undo.label : ""} className={`${SUB} disabled:opacity-50`}>
+            ↶ 元に戻す{undos.length > 1 ? `（${undos.length}）` : ""}
+          </button>
+          <button type="button" disabled={!redo || busy} onClick={doRedo} title={redo ? redo.label : ""} className={`${SUB} disabled:opacity-50`}>
+            ↷ やり直す{redos.length > 1 ? `（${redos.length}）` : ""}
+          </button>
+          <label className="flex min-h-11 items-center gap-2 text-base" title="遅らせると後ろの工程だけ、早めると前の工程だけが同じだけずれます">
+            <input type="checkbox" checked={link} onChange={(e) => setOpt({ link: e.target.checked })} className="h-5 w-5" />
+            前後の工程も連動
+          </label>
+          <label className="flex min-h-11 items-center gap-2 text-base" title="土日・休日を数えず、稼働日でずらします">
+            <input type="checkbox" checked={work} onChange={(e) => setOpt({ work: e.target.checked })} className="h-5 w-5" />
+            休日を数えない
+          </label>
+          {(undo || redo) && (
+            <span className="text-sm text-ink-sub">
+              {undo ? `次に戻すのは：${undo.label}` : ""}
+              {undo && redo ? "／" : ""}
+              {redo ? `次にやり直すのは：${redo.label}` : ""}
+            </span>
+          )}
+          {selMode && <span className="text-base">押した棒を選ぶ・外す（日付の小窓は開きません）</span>}
+        </>
+      )}
+        <span className="ml-auto text-base">
+          {only ? `選んだ品目 ${rows.length - candN}件${q.trim() ? `・候補 ${candN}件${candN >= CAND_MAX ? `（先頭${CAND_MAX}件）` : ""}` : ""}` : `${rows.length}件`}
+        </span>
+        <details className="relative">
+          <summary className="flex min-h-11 cursor-pointer items-center rounded-lg border border-accent bg-white px-4 text-base font-bold text-accent">使い方</summary>
+          <div className="absolute right-0 z-40 mt-1 w-[32rem] max-w-[90vw] rounded-lg border border-line bg-white p-4 text-base shadow-lg">
+            <p>棒＝開始予定〜納期。灰色の列は土日・休日。今日は青い縦線。</p>
+            {admin ? (
+              <p className="mt-2">
+                棒を押すと予定を直せます。パソコンのマウスなら棒を左右に引っぱっても動きます（右の端をつかむと納期だけ）。何本かまとめて動かすときは、Ctrl（か Shift）を押しながら押すか、「複数選ぶ」を入れて押します（前へは −3 のように入れます）。
+                「前後の工程も連動」：遅らせると後ろの工程、早めると前の工程が同じだけずれます。
+              </p>
+            ) : (
+              <p className="mt-2">予定を直せるのは管理者だけです。</p>
+            )}
+            <p className="mt-2">
+              見たい品目だけを並べるときは、行の左の「＋入れる」を押し、上の「選んだ品目だけ」を押します。選んだ品目は、期間や納品済みに関係なく出ます。「選んだ品目だけ」のときに さがす欄に入れると、下に候補が出ます（＋入れる で足す）。工程一覧でチェックして「ガントで見る」でも開けます。
+            </p>
+          </div>
+        </details>
       </div>
       {/* 自由に選んだ品目（2026-12-01）。行の「＋入れる」で足し、札の ✕ で外す */}
       {pick.length > 0 && (
-        <div className="mt-2 rounded-lg border-2 border-accent bg-white p-4" role="region" aria-label="選んだ品目">
+        <div className="mt-1 rounded-lg border-2 border-accent bg-white px-2 py-1" role="region" aria-label="選んだ品目">
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
@@ -623,10 +694,9 @@ export default function GanttView() {
             >
               選んだのを全部外す
             </button>
-          </div>
-          <ul className="mt-2 flex flex-wrap gap-2">
+          <ul className="contents">
             {pickedItems.map((it) => (
-              <li key={it.id} className="flex items-center gap-1 rounded-full border border-accent bg-[#EAF1FB] py-1 pr-1 pl-3 text-base">
+              <li key={it.id} className="flex items-center gap-1 rounded-full border border-accent bg-[#EAF1FB] pr-1 pl-3 text-base">
                 <span className="font-bold">{it.mgmt_no}</span>
                 <span className="text-sm text-ink-sub">{it.drawing_no}</span>
                 <button
@@ -640,46 +710,8 @@ export default function GanttView() {
               </li>
             ))}
           </ul>
-          {lost > 0 && <p className="mt-2 text-sm text-danger">見つからない品目が{lost}件あります（ごみ箱に入れたか、消えた品目です）。</p>}
-          <p className="mt-2 text-sm text-ink-sub">
-            {only
-              ? "選んだ品目は、期間や納品済みに関係なく出します。さがす欄に入れると、下に候補が出ます（＋入れる で足す）。"
-              : "「選んだ品目だけ」を押すと、選んだ品目だけのガントになります。"}
-          </p>
-        </div>
-      )}
-      {admin && (
-        <div className="mt-2 flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            onClick={() => setSelMode(!selMode)}
-            aria-pressed={selMode}
-            className={`min-h-11 rounded-lg border px-4 text-base font-bold ${selMode ? "border-accent bg-accent text-white" : "border-accent bg-white text-accent"}`}
-          >
-            {selMode ? "☑ 複数選ぶ：オン" : "☐ 複数選ぶ"}
-          </button>
-          <button type="button" disabled={!undo || busy} onClick={doUndo} title={undo ? undo.label : ""} className={`${SUB} disabled:opacity-50`}>
-            ↶ 元に戻す{undos.length > 1 ? `（${undos.length}）` : ""}
-          </button>
-          <button type="button" disabled={!redo || busy} onClick={doRedo} title={redo ? redo.label : ""} className={`${SUB} disabled:opacity-50`}>
-            ↷ やり直す{redos.length > 1 ? `（${redos.length}）` : ""}
-          </button>
-          <label className="flex min-h-11 items-center gap-2 text-base" title="遅らせると後ろの工程だけ、早めると前の工程だけが同じだけずれます">
-            <input type="checkbox" checked={link} onChange={(e) => setOpt({ link: e.target.checked })} className="h-5 w-5" />
-            前後の工程も連動する（遅らせる→後ろ・早める→前）
-          </label>
-          <label className="flex min-h-11 items-center gap-2 text-base">
-            <input type="checkbox" checked={work} onChange={(e) => setOpt({ work: e.target.checked })} className="h-5 w-5" />
-            休日を数えない（稼働日でずらす）
-          </label>
-          {(undo || redo) && (
-            <span className="text-sm text-ink-sub">
-              {undo ? `次に戻すのは：${undo.label}` : ""}
-              {undo && redo ? "／" : ""}
-              {redo ? `次にやり直すのは：${redo.label}` : ""}
-            </span>
-          )}
-          {selMode && <span className="text-base">押した棒を選ぶ・外す（日付の小窓は開きません）</span>}
+          {lost > 0 && <span className="text-sm text-danger">見つからない品目が{lost}件（ごみ箱に入れたか、消えた品目）</span>}
+          </div>
         </div>
       )}
       {admin && sel.size > 0 && (
@@ -722,16 +754,7 @@ export default function GanttView() {
           </button>
         </div>
       )}
-      <p className="mt-2 text-sm text-ink-sub">
-        棒＝開始予定〜納期。灰色の列は土日・休日。
-        {admin
-          ? "棒を押すと予定を直せます。パソコンのマウスなら棒を左右に引っぱっても動きます（右の端をつかむと納期だけ）。何本かまとめて動かすときは、Ctrl（か Shift）を押しながら押すか、「複数選ぶ」を入れて押します（前へは −3 のように入れます）。"
-          : "予定を直せるのは管理者だけです。"}{" "}
-        {pick.length === 0 && "見たい品目だけを並べるときは、行の左の「＋入れる」を押します。"}{" "}
-        {only ? `選んだ品目 ${rows.length - candN}件${q.trim() ? `・候補 ${candN}件${candN >= CAND_MAX ? `（先頭${CAND_MAX}件）` : ""}` : ""}` : `${rows.length}件`}
-      </p>
-
-      <div ref={boxRef} className="mt-2 overflow-auto overscroll-contain rounded border border-line" style={{ height: boxH }}>
+      <div ref={boxRef} className="mt-1 overflow-auto overscroll-contain rounded border border-line" style={{ height: boxH }}>
         <div style={{ width }}>
           {/* 日付の見出し（縦に動かしても上に残す） */}
           <div className="sticky top-0 z-30 flex border-b border-line bg-white">
