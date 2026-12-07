@@ -11,6 +11,7 @@
  */
 import type { CaseRow, ItemRow, ProcRow } from "./types";
 import { nowJst } from "./time";
+import { AUTO_SHIP_NAME, AUTO_SHIP_SLOT, needAutoShip } from "./rules";
 
 type Db = D1Database;
 
@@ -202,7 +203,7 @@ export async function saveCase(db: Db, d: SaveInput, who: string, worker: string
       const pr: ProcRow = {
         ...(op0 ?? {
           mnet_slot: "", started_at: "", done_at: "", done_qty: "", inspected_on: "", inspector: "", extra_json: "",
-          started_by: "", done_by: "", defect_qty: "", comment: "", defect_reason: "",
+          started_by: "", done_by: "", defect_qty: "", comment: "", defect_reason: "", lane_order: null,
         }),
         id: y.id,
         item_id: x.id,
@@ -219,6 +220,18 @@ export async function saveCase(db: Db, d: SaveInput, who: string, worker: string
         pChanged = true;
       }
     });
+    // 工程の最後に「出荷」が無ければ足す（2026-12-07 川﨑部長：工程の最後は必ず出荷）
+    if (x.procs.length && needAutoShip(r.kubun, x.procs.map((y) => y.f.name.trim()))) {
+      const pid = "Ps" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+      putP.push({
+        id: pid, item_id: x.id, seq: String(x.procs.length + 1), in_out: "社内", mnet_slot: AUTO_SHIP_SLOT, name: AUTO_SHIP_NAME,
+        assignee: "", machine: "", plan_start: "", due: r.final_due, started_at: "", done_at: "", done_qty: "", inspected_on: "",
+        inspector: "", unit_price: "", std_time: "", note: "", extra_json: "", started_by: "", done_by: "", defect_qty: "", comment: "", defect_reason: "", lane_order: null,
+      } as ProcRow);
+      keepP.add(pid);
+      pChanged = true;
+      what.push("出荷の工程を足す");
+    }
     (PI[x.id] ?? []).forEach((p) => {
       if (!keepP.has(p.id)) {
         delP.push(p.id);

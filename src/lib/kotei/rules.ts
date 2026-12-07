@@ -16,6 +16,31 @@ export function isShipName(n: string): boolean {
   return /出荷/.test(n) && !/目視|検査/.test(n);
 }
 
+/**
+ * 工程の最後には必ず「出荷」の工程を置く（2026-12-07 川﨑部長）。
+ * エムネットは出荷を工程でなく「納品・配送情報」で記録している案件が多いので、出荷の名前の工程が無い品目には、
+ * アプリの側で「出荷」の工程を最後に足す。エムネットの枠の名前は AUTO_SHIP_SLOT（取り込みのたびに同じ枠として突き合わせる）。
+ */
+export const AUTO_SHIP_SLOT = "出荷（自動）";
+export const AUTO_SHIP_NAME = "出荷";
+export function needAutoShip(kubun: string, names: string[]): boolean {
+  return kubun !== STOCK_CAT && !names.some((n) => isShipName(String(n || "")));
+}
+/** 納品・配送情報（delivery_json）の「納品/出荷日」のいちばん遅い日。無ければ空 */
+export function lastDeliveryDate(deliveryJson: string): string {
+  if (!deliveryJson) return "";
+  try {
+    const arr = JSON.parse(deliveryJson) as Record<string, string>[];
+    return arr
+      .map((s) => String(s["納品/出荷日"] || ""))
+      .filter((d) => /^\d{4}\/\d{2}\/\d{2}$/.test(d))
+      .sort()
+      .pop() ?? "";
+  } catch {
+    return "";
+  }
+}
+
 export function sortProcs<T extends Pick<ProcRow, "seq">>(ps: T[]): T[] {
   return ps.slice().sort((x, y) => Number(x.seq) - Number(y.seq));
 }

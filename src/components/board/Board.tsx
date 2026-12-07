@@ -10,9 +10,10 @@
  * 2段目：札を押すと、工程の大きい画面（ProcPanel・画面に重ねる）が開き、開始・完了・作業を押せる。
  * 品目（管理番号）を押すと、工程カード（ProcCards・エムネットと同じ並び）が開く（2026-11-22）。
  *   行の左のチェックで選んだ品目の、まだの工程を「外注工程・社内工程・出荷工程」の種類ごとにまとめて完了にできる（2026-12-01）。
+ *   Shift を押しながらチェックすると、前に押した行からその行までをまとめて選ぶ・外す（2026-12-07）。
  *   同じチェックで「選んだ○件をガントで見る」も押せる（2026-12-01。ガントの /gantt?items=ID,ID で選んだ品目だけを出す）。
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import type { Board, BoardItem, BoardProc } from "@/lib/kotei/board";
 import type { Act } from "@/lib/kotei/acts";
@@ -174,6 +175,7 @@ export default function BoardView() {
   const [open, setOpen] = useState<string | null>(null);
   const [panel, setPanel] = useState<{ item: string; pid: string } | null>(null);
   const [sel, setSel] = useState<Set<string>>(new Set());
+  const lastCheck = useRef<string | null>(null); // Shift で範囲を選ぶときの起点（前に押した品目）
   // 記入漏れをまとめて完了（2026-11-28 川﨑部長）：札を押して工程を選ぶモード・選んだ工程・完了日（管理者だけ指定できる）
   const [pickMode, setPickMode] = useState(false);
   const [picked, setPicked] = useState<Set<string>>(new Set());
@@ -621,10 +623,21 @@ export default function BoardView() {
             picked={picked}
             canPick={(p) => pickable(it, p)}
             checked={sel.has(it.id)}
-            onCheck={(on) => {
+            onCheck={(on, shift) => {
+              // Shift を押しながら押すと、前に押した品目からここまでの間（見えている行・チェックできる行）をまとめて同じ状態に（2026-12-07）
               const n = new Set(sel);
-              if (on) n.add(it.id);
+              const shown = rows.slice(0, limit);
+              const a = shift && lastCheck.current ? shown.findIndex((x) => x.id === lastCheck.current) : -1;
+              const b = shown.findIndex((x) => x.id === it.id);
+              if (a >= 0 && b >= 0) {
+                shown.slice(Math.min(a, b), Math.max(a, b) + 1).forEach((x) => {
+                  if (!curOf(x)) return;
+                  if (on) n.add(x.id);
+                  else n.delete(x.id);
+                });
+              } else if (on) n.add(it.id);
               else n.delete(it.id);
+              lastCheck.current = it.id;
               setSel(n);
             }}
             panel={(p) => <ProcPanel key={p.id} it={it} p={p} me={me} worker={worker} lists={board.lists} send={send} onClose={() => setPanel(null)} onMemoSaved={() => show(fetchBoard())} />}
@@ -753,7 +766,7 @@ function ItemRowView({
   panelPid: string | null;
   onChip: (pid: string) => void;
   checked: boolean;
-  onCheck: (on: boolean) => void;
+  onCheck: (on: boolean, shift: boolean) => void;
   panel: (p: BoardProc) => React.ReactNode;
   admin: boolean;
   onQuick: (p: BoardProc) => void;
@@ -781,8 +794,14 @@ function ItemRowView({
       >
         <div className="flex min-w-0 gap-2 lg:w-80 lg:shrink-0">
         {cur && !pickMode ? (
-          <label className="flex min-h-11 min-w-11 shrink-0 items-start justify-center pt-1" title="外注工程・社内工程・出荷工程をまとめて完了する・選んだ品目をガントで見るときに選ぶ">
-            <input type="checkbox" checked={checked} onChange={(e) => onCheck(e.target.checked)} className="h-5 w-5" aria-label={`${it.mgmt_no}を選ぶ`} />
+          <label className="flex min-h-11 min-w-11 shrink-0 items-start justify-center pt-1" onMouseDown={(e) => e.shiftKey && e.preventDefault()} title="外注工程・社内工程・出荷工程をまとめて完了する・選んだ品目をガントで見るときに選ぶ（Shift を押しながらで、前に押した行からここまでをまとめて）">
+            <input
+              type="checkbox"
+              checked={checked}
+              onChange={(e) => onCheck(e.target.checked, !!(e.nativeEvent as MouseEvent).shiftKey)}
+              className="h-5 w-5"
+              aria-label={`${it.mgmt_no}を選ぶ`}
+            />
           </label>
         ) : (
           <span className="min-w-11 shrink-0" />

@@ -9,7 +9,7 @@
  */
 import type { CaseRow, CsvRec, ItemRow, MasterRow, ProcRow, ProcText } from "./types";
 import { CASE_LABEL, ITEM_LABEL, PROC_LABEL } from "./types";
-import { masterMap, normOne, OLD_DUE, sortProcs, stockRole, type MasterMap } from "./rules";
+import { AUTO_SHIP_NAME, AUTO_SHIP_SLOT, lastDeliveryDate, masterMap, needAutoShip, normOne, OLD_DUE, sortProcs, stockRole, type MasterMap } from "./rules";
 import { nowJst } from "./time";
 
 type Db = D1Database;
@@ -110,6 +110,35 @@ function normRec(rec: CsvRec, map: MasterMap, cnt: Record<string, number>): CsvR
     fix(o, "assignee", p.in_out === "外注" ? "外注先" : "作業者");
   });
   return r;
+}
+
+/**
+ * 出荷の名前の工程が無い品目には、最後に「出荷」の工程を足す（2026-12-07 川﨑部長）。
+ * エムネットの納品・配送情報に納品/出荷日が入っていれば、その日（いちばん遅い日）で完了にする。
+ * 入っていなければまだ（アプリで出荷を押したときの完了は、取り込みの KEEP で残る）。
+ */
+function addAutoShip(rec: CsvRec): void {
+  if (!needAutoShip(rec.i.kubun, rec.p.map((p) => p.name))) return;
+  const d = lastDeliveryDate(rec.i.delivery_json);
+  rec.p.push({
+    seq: String(rec.p.length + 1),
+    in_out: "社内",
+    mnet_slot: AUTO_SHIP_SLOT,
+    name: AUTO_SHIP_NAME,
+    assignee: "",
+    machine: "",
+    plan_start: "",
+    due: rec.i.final_due,
+    started_at: d,
+    done_at: d,
+    done_qty: "",
+    inspected_on: "",
+    inspector: "",
+    unit_price: "",
+    std_time: "",
+    note: d ? "エムネットの納品・配送情報から完了" : "",
+    extra_json: "",
+  });
 }
 
 type NewProc = Omit<ProcRow, "item_id">;
@@ -230,6 +259,7 @@ function analyze(recs: CsvRec[], st: State): Analysis {
   const seen: Record<string, boolean> = {};
   recs.forEach((raw) => {
     const rec = normRec(raw, st.map, norm);
+    addAutoShip(rec);
     seen[rec.i.barcode] = true;
     const ex = st.byBc[rec.i.barcode];
     const m = mergeRec(rec, ex);
