@@ -25,6 +25,31 @@ const DANGER = `${BTN} border border-danger bg-white text-danger`;
 const INPUT = "min-h-11 rounded border border-ink-sub bg-white px-2 text-base";
 
 const fmt = (n: number) => String(Math.round(n * 1000) / 1000);
+/** 'YYYY/MM/DD HH:MM' ⇔ 日時の欄（datetime-local の 'YYYY-MM-DDTHH:MM'） */
+const toLocal = (v: string) => (v ? v.replace(/\//g, "-").replace(" ", "T").slice(0, 16) : "");
+const fromLocal = (v: string) => (v ? v.replace(/-/g, "/").replace("T", " ").slice(0, 16) : "");
+const nowLocal = () => {
+  const d = new Date(Date.now() + 9 * 3600 * 1000); // 日本時間
+  return d.toISOString().slice(0, 16);
+};
+
+/** 過去の日時を入れる欄（空＝今。今より後は選べない）。2026-12-09 */
+function WhenInput({ label, value, onChange, hint }: { label: string; value: string; onChange: (v: string) => void; hint?: string }) {
+  return (
+    <label className="flex flex-col gap-1 text-sm">
+      {label}
+      <span className="flex items-center gap-1">
+        <input type="datetime-local" value={toLocal(value)} max={nowLocal()} onChange={(e) => onChange(fromLocal(e.target.value))} className={`${INPUT} w-56`} aria-label={label} />
+        {value && (
+          <button type="button" onClick={() => onChange("")} className="min-h-11 px-2 text-sm text-accent underline" aria-label={`${label}を空に戻す`}>
+            空に
+          </button>
+        )}
+      </span>
+      {hint && <span className="text-ink-sub">{hint}</span>}
+    </label>
+  );
+}
 const sumGood = (ws: BoardWork[]) => ws.reduce((t, w) => t + (Number(w.good_qty) || 0), 0);
 const sumNg = (ws: BoardWork[]) => ws.reduce((t, w) => t + (Number(w.defect_qty) || 0), 0);
 
@@ -106,6 +131,8 @@ export default function ProcPanel({
             閉じる
           </button>
         </div>
+
+        {started && <TimeFix key={`${p.started_at}|${p.done_at}`} p={p} isShip={isShip} busy={busy} run={run} />}
 
         {/* 案件メモ欄：品番の注意（黄色）を必ず出す・この案件のメモは畳む（2026-11-24） */}
         <div className="mt-4">
@@ -232,6 +259,10 @@ function StartStep({
   const [qty, setQty] = useState(p.works.length ? fmt(goodSoFar) : p.done_qty || it.qty || "");
   const [ng, setNg] = useState(p.works.length ? fmt(sumNg(p.works)) || "" : p.defect_qty || "");
   const [why, setWhy] = useState(p.defect_reason || "");
+  // 過去の日時で入れる（空＝今）。2026-12-09
+  const [sAt, setSAt] = useState("");
+  const [eAt, setEAt] = useState("");
+  const started = !!p.started_at;
   return (
     <div className="rounded-lg bg-card p-4">
       {others.length > 0 && <p className="mb-2 text-base">いま作業中：<b>{others.map((w) => w.worker).join("・")}</b></p>}
@@ -257,8 +288,24 @@ function StartStep({
               <ReasonSelect value={why} onChange={setWhy} reasons={lists.reasons} />
             </label>
           )}
+          <div className="mt-4 flex flex-wrap gap-4">
+            {!started && <WhenInput label="開始の日時（空＝完了と同じ）" value={sAt} onChange={setSAt} />}
+            <WhenInput label="完了の日時（空＝今）" value={eAt} onChange={setEAt} />
+          </div>
+          {started && <p className="mt-1 text-sm text-ink-sub">開始 {p.started_at}（開始を直すときは上の「開始・完了の日時を直す」）</p>}
           <div className="mt-4 flex flex-wrap gap-2">
-            <button type="button" disabled={busy || qty === ""} onClick={() => run([{ op: "done", pid: p.id, qty, ng, why: Number(ng) > 0 ? why : "" }], `${p.name}を完了にしました`)} className={MAIN}>
+            <button
+              type="button"
+              disabled={busy || qty === "" || (!!sAt && !eAt)}
+              title={sAt && !eAt ? "開始の日時を入れたときは、完了の日時も入れてください" : ""}
+              onClick={() =>
+                run(
+                  [{ op: "done", pid: p.id, qty, ng, why: Number(ng) > 0 ? why : "", ...(eAt ? { at: eAt, s: started ? "" : sAt } : {}) }],
+                  `${p.name}を完了にしました${eAt ? `（${eAt}）` : ""}`
+                )
+              }
+              className={MAIN}
+            >
               ✔ 工程を完了
             </button>
             <button type="button" onClick={() => setQuick(false)} className={SUB}>
@@ -267,7 +314,53 @@ function StartStep({
           </div>
         </div>
       )}
+      {!started && (
+        <details className="mt-4 text-base">
+          <summary className="cursor-pointer text-accent">開始だけ、過去の日時で記録する</summary>
+          <div className="mt-2 flex flex-wrap items-end gap-2">
+            <WhenInput label="開始の日時" value={sAt} onChange={setSAt} />
+            <button type="button" disabled={busy || !sAt} onClick={() => run([{ op: "start", pid: p.id, at: sAt }], `${p.name}を開始にしました（${sAt}）`)} className={SUB}>
+              ▶ この日時で開始
+            </button>
+          </div>
+        </details>
+      )}
     </div>
+  );
+}
+
+/** 始まった・終わった工程の開始・完了の日時を直す（pTime・だれでも・2026-12-09） */
+function TimeFix({ p, isShip, busy, run }: { p: BoardProc; isShip: boolean; busy: boolean; run: (acts: Act[], msg: string) => Promise<boolean> }) {
+  const [s, setS] = useState(p.started_at);
+  const [e, setE] = useState(p.done_at);
+  const done = !!p.done_at;
+  const canDone = done && !isShip;
+  const changed = s !== p.started_at || (canDone && e !== p.done_at);
+  return (
+    <details
+      className="mt-2 text-base"
+      onToggle={(ev) => {
+        if ((ev.target as HTMLDetailsElement).open) {
+          setS(p.started_at);
+          setE(p.done_at);
+        }
+      }}
+    >
+      <summary className="cursor-pointer text-accent">開始・完了の日時を直す（過去の日付で入れるとき）</summary>
+      <div className="mt-2 flex flex-wrap items-end gap-4 rounded-lg border border-line p-3">
+        <WhenInput label="開始の日時" value={s} onChange={setS} />
+        {canDone && <WhenInput label="完了の日時" value={e} onChange={setE} />}
+        {done && isShip && <p className="text-sm text-ink-sub">出荷の工程の完了の日時は、出荷の記録で決まります。</p>}
+        <button
+          type="button"
+          disabled={busy || !changed || !s || (canDone && !e)}
+          onClick={() => run([{ op: "pTime", pid: p.id, s, e: canDone ? e : p.done_at, base: { s: p.started_at, e: p.done_at } }], `${p.name}の日時を直しました`)}
+          className={MAIN}
+        >
+          日時を保存
+        </button>
+      </div>
+    </details>
   );
 }
 
@@ -535,11 +628,13 @@ function AddWork({
   run: (acts: Act[], msg: string) => Promise<boolean>;
   defaultMc: string;
 }) {
-  const [f, setF] = useState({ qty: "", ng: "", why: "", memo: "", mc: defaultMc });
+  const [f, setF] = useState({ qty: "", ng: "", why: "", memo: "", mc: defaultMc, s: "", e: "" });
   return (
     <div className="mt-2 rounded border border-dashed border-ink-sub p-2">
-      <p className="text-sm text-ink-sub">終わった作業をあとから記録する（作業者は自分・日時は今）</p>
+      <p className="text-sm text-ink-sub">終わった作業をあとから記録する（作業者は自分・日時は空なら今。前の日の作業は開始・終了を入れる）</p>
       <div className="mt-1 flex flex-wrap items-end gap-2">
+        <WhenInput label="開始" value={f.s} onChange={(v) => setF({ ...f, s: v })} />
+        <WhenInput label="終了" value={f.e} onChange={(v) => setF({ ...f, e: v })} />
         <label className="flex flex-col gap-1 text-sm">
           完成数
           <input value={f.qty} onChange={(e) => setF({ ...f, qty: e.target.value })} inputMode="decimal" className={`${INPUT} w-24 text-right`} />
@@ -566,7 +661,7 @@ function AddWork({
           type="button"
           disabled={busy || (f.qty === "" && f.ng === "")}
           onClick={async () => {
-            if (await run([{ op: "wAdd", pid, ...f, why: Number(f.ng) > 0 ? f.why : "" }], "作業を記録しました")) setF({ qty: "", ng: "", why: "", memo: "", mc: defaultMc });
+            if (await run([{ op: "wAdd", pid, ...f, why: Number(f.ng) > 0 ? f.why : "" }], "作業を記録しました")) setF({ qty: "", ng: "", why: "", memo: "", mc: defaultMc, s: "", e: "" });
           }}
           className={SUB}
         >

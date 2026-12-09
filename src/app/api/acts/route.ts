@@ -5,7 +5,7 @@ import { masterMap, normOne } from "@/lib/kotei/rules";
 
 export const dynamic = "force-dynamic";
 
-const OPS = new Set(["start", "done", "undoStart", "undoDone", "pMemo", "wStart", "wAdd", "wEnd", "wEdit", "wUndo", "ship", "unship"]);
+const OPS = new Set(["start", "done", "undoStart", "undoDone", "pMemo", "pTime", "wStart", "wAdd", "wEnd", "wEdit", "wUndo", "ship", "unship"]);
 const STR_KEYS = ["pid", "wid", "sid", "qty", "ng", "memo", "why", "mc", "s", "e", "at"] as const;
 const SHIP_KEYS = ["ship_date", "dest", "contact", "packages", "carrier", "slip_no", "time_spec", "note", "from_stock"] as const;
 

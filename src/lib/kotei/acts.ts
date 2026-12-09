@@ -12,6 +12,9 @@
  *   - 作業者はログインした人（共有メールのときだけ、一覧から選んだ人）。他人の名前では押せない
  *   - 同じ操作が2回届いたときは、実績記録の「操作の札」で見分けて1回分にする
  * 完了日の指定（at）：記入漏れをまとめて完了するとき、管理者だけ過去の日付で完了にできる（時刻は押した時刻の時:分）。開始より前の日・出荷の工程は断る。
+ * 過去の日時（2026-12-09 川﨑部長）：だれでも、工程の開始・完了・あとから記録する作業に過去の日時を指定できる（今より後はだめ）。
+ *   start / done の at（'YYYY/MM/DD HH:MM'）・done の s（開始していない工程の開始日時）・wAdd の s / e（作業の開始・終了）。
+ *   'pTime'＝始まった・終わった工程の開始・完了の日時を直す。操作の記録に「日時を指定」「日時を直す」と残す。
  * 3段目：'ship'（分納＝工程は完了にせず出荷だけ記録。何回でも）・'unship'（出荷を取り消す。工程の完了はそのまま）。
  * エムネットの作業ログの取り込みは worklog.ts。
  */
@@ -34,7 +37,7 @@ export interface ShipInput {
 }
 
 export interface Act {
-  op: "start" | "done" | "undoStart" | "undoDone" | "pMemo" | "wStart" | "wAdd" | "wEnd" | "wEdit" | "wUndo" | "ship" | "unship";
+  op: "start" | "done" | "undoStart" | "undoDone" | "pMemo" | "pTime" | "wStart" | "wAdd" | "wEnd" | "wEdit" | "wUndo" | "ship" | "unship";
   pid?: string; // 工程ID
   sid?: string; // 出荷ID（unship）
   wid?: string; // 作業ID（wEnd・wEdit・wUndo）
@@ -43,11 +46,11 @@ export interface Act {
   memo?: string; // コメント
   why?: string; // 不良の理由
   mc?: string; // 機械
-  s?: string; // 作業を直すときの開始日時
-  e?: string; // 作業を直すときの終了日時
+  s?: string; // 作業を直すとき・あとから記録するときの開始日時／工程の完了で、まだ開始していない工程の開始日時／pTime の工程の開始日時
+  e?: string; // 作業を直すとき・あとから記録するときの終了日時／pTime の工程の完了日時
   base?: { s?: string; e?: string } | string; // 画面が見ていた開始・完了日時（工程）／作業の行の印（作業を直す）
   ship?: ShipInput; // 出荷の工程の完了のとき
-  at?: string; // 完了日を指定するとき（'YYYY/MM/DD'・管理者だけ・出荷の工程はだめ・今日より後はだめ）。記入漏れのまとめて完了で使う（2026-11-28）
+  at?: string; // 開始・完了の日時を指定するとき。'YYYY/MM/DD HH:MM'（だれでも・今より後はだめ・2026-12-09）か 'YYYY/MM/DD'（記入漏れのまとめて完了・管理者だけ・時刻は押した時刻・2026-11-28）。出荷の工程の完了はだめ
 }
 
 export class ActError extends Error {}
@@ -160,10 +163,24 @@ export async function applyActs(db: Db, p: { acts: Act[]; worker: string; accoun
     if (s !== "" && !/^\d+(\.\d+)?$/.test(s)) errs.push(`${name}：${h}が数字ではありません（${s}）`);
     return s;
   };
+  /** 過去の日時の指定（'YYYY/MM/DD HH:MM'）を確かめる。空なら ""、おかしければ null（errs に足す） */
+  const pastAt = (v: unknown, h: string, name: string): string | null => {
+    const d = txt(v);
+    if (!d) return "";
+    if (!okAt(d)) {
+      errs.push(`${name}：${h}の形がおかしいです（${d}。例 2026/11/26 08:00）`);
+      return null;
+    }
+    if (d > now) {
+      errs.push(`${name}：${h}が今より後です（${d}）`);
+      return null;
+    }
+    return d;
+  };
 
   type Plan =
     | { kind: "work"; op: "wEnd" | "wEdit" | "wUndo"; w: WorkRow; f: { qty: string; ng: string; memo: string; s: string; e: string; mc: string; why: string } }
-    | { kind: "proc"; op: string; r: ProcRow; set: Partial<ProcRow>; qty: string; wid?: string; f?: { qty: string; ng: string; memo: string; why: string; mc: string }; ship?: ShipInput | null }
+    | { kind: "proc"; op: string; r: ProcRow; set: Partial<ProcRow>; qty: string; wid?: string; f?: { qty: string; ng: string; memo: string; why: string; mc: string; s?: string; e?: string }; ship?: ShipInput | null; note?: string }
     | { kind: "unship"; sid: string };
   const plan: Plan[] = [];
   // 出荷の欄をそろえる（出荷日が無ければ今日・担当者が無ければ作業者）
@@ -258,13 +275,24 @@ export async function applyActs(db: Db, p: { acts: Act[]; worker: string; accoun
         errs.push(`${name}：もう完了した工程です。作業を足すときは、先に「工程の完了を取り消す」を押してください`);
         continue;
       }
+      // あとから記録する作業は、開始・終了の日時を指定できる（空なら今）
+      const ws = a.op === "wAdd" ? pastAt(a.s, "作業の開始", name) : "";
+      const we = a.op === "wAdd" ? pastAt(a.e, "作業の終了", name) : "";
+      if (ws === null || we === null) continue;
+      const wEndAt = we || when;
+      const wStartAt = ws || wEndAt;
+      if (wEndAt < wStartAt) {
+        errs.push(`${name}：作業の終了が開始より前になっています`);
+        continue;
+      }
       const f =
         a.op === "wAdd"
-          ? { qty: num(a.qty, "完成数", name), ng: num(a.ng, "不良数", name), memo: txt(a.memo), why: txt(a.why), mc: txt(a.mc) }
+          ? { qty: num(a.qty, "完成数", name), ng: num(a.ng, "不良数", name), memo: txt(a.memo), why: txt(a.why), mc: txt(a.mc), s: wStartAt, e: wEndAt }
           : { qty: "", ng: "", memo: "", why: "", mc: txt(a.mc) };
-      if (!s) {
-        set.started_at = when;
-        set.started_by = worker;
+      if (!s || (a.op === "wAdd" && wStartAt < s)) {
+        // 工程がまだ始まっていなければ作業の開始で始める。前の日の作業をあとから記録したときは、工程の開始もその日に早める
+        set.started_at = a.op === "wAdd" ? wStartAt : when;
+        set.started_by = s ? r.started_by : worker;
       }
       plan.push({ kind: "proc", r, set, op: a.op === "wAdd" ? "作業の記録" : "作業の開始", qty: f.qty, wid: newId("W"), f });
     } else if (a.op === "pMemo") {
@@ -279,9 +307,11 @@ export async function applyActs(db: Db, p: { acts: Act[]; worker: string; accoun
         skipped.push(`${name}：ほかの人が先に開始していました（${s}）`);
         continue;
       }
-      set.started_at = when;
+      const at = pastAt(a.at, "開始の日時", name);
+      if (at === null) continue;
+      set.started_at = at || when;
       set.started_by = worker;
-      plan.push({ kind: "proc", r, set, op: "開始", qty: "" });
+      plan.push({ kind: "proc", r, set, op: "開始", qty: "", note: at ? `日時を指定（${at}）` : "" });
     } else if (a.op === "done") {
       if (e) {
         skipped.push(`${name}：ほかの人が先に完了していました（${e}）`);
@@ -302,7 +332,25 @@ export async function applyActs(db: Db, p: { acts: Act[]; worker: string; accoun
       }
       // 完了日の指定（記入漏れのまとめて完了・管理者だけ）
       let at = when;
-      if (a.at) {
+      let startAt = "";
+      let note = "";
+      if (a.at && okAt(txt(a.at))) {
+        // 日時で指定（だれでも・2026-12-09）
+        if (isShip) {
+          errs.push(`${name}：出荷の工程は完了の日時を指定できません（出荷日を入れて出荷を記録してください）`);
+          continue;
+        }
+        const d = pastAt(a.at, "完了の日時", name);
+        const ds = pastAt(a.s, "開始の日時", name);
+        if (d === null || ds === null) continue;
+        at = d;
+        startAt = s ? "" : ds || d;
+        if ((s || startAt) > at) {
+          errs.push(`${name}：完了（${at}）が開始（${s || startAt}）より前になっています${s ? "。先に「開始・完了の日時を直す」で開始を直してください" : ""}`);
+          continue;
+        }
+        note = `日時を指定（${startAt && startAt !== at ? `開始 ${startAt}・` : ""}完了 ${at}）`;
+      } else if (a.at) {
         const d = txt(a.at);
         if (!admin) {
           errs.push(`${name}：完了日を指定できるのは管理者だけです`);
@@ -323,7 +371,7 @@ export async function applyActs(db: Db, p: { acts: Act[]; worker: string; accoun
         }
       }
       if (!s) {
-        set.started_at = at;
+        set.started_at = startAt || at;
         set.started_by = worker;
       }
       set.done_at = at;
@@ -332,7 +380,39 @@ export async function applyActs(db: Db, p: { acts: Act[]; worker: string; accoun
       set.defect_qty = num(a.ng, "不良数", name);
       if (a.memo !== undefined) set.comment = txt(a.memo);
       if (a.why !== undefined) set.defect_reason = Number(set.defect_qty) > 0 ? txt(a.why) : "";
-      plan.push({ kind: "proc", r, set, op: "完了", qty, ship });
+      plan.push({ kind: "proc", r, set, op: "完了", qty, ship, note });
+    } else if (a.op === "pTime") {
+      // 始まった・終わった工程の開始・完了の日時を直す（だれでも・2026-12-09）
+      if (!s) {
+        errs.push(`${name}：まだ始まっていない工程です（開始するときに日時を指定してください）`);
+        continue;
+      }
+      if (s !== (b.s || "") || e !== (b.e || "")) {
+        errs.push(`${name}：画面を見ている間にほかの人が変えたので、日時を直しませんでした`);
+        continue;
+      }
+      const ns = pastAt(a.s, "開始の日時", name);
+      const ne = e ? pastAt(a.e, "完了の日時", name) : "";
+      if (ns === null || ne === null) continue;
+      if (!ns || (e && !ne)) {
+        errs.push(`${name}：日時が空です（直すときは ${e ? "開始と完了" : "開始"} を入れてください）`);
+        continue;
+      }
+      if (e && ne < ns) {
+        errs.push(`${name}：完了（${ne}）が開始（${ns}）より前になっています`);
+        continue;
+      }
+      if (isShip && e && ne !== e) {
+        errs.push(`${name}：出荷の工程の完了の日時は直せません（出荷の記録を直してください）`);
+        continue;
+      }
+      if (ns === s && ne === e) {
+        skipped.push(`${name}：日時は変わっていません`);
+        continue;
+      }
+      set.started_at = ns;
+      if (e) set.done_at = ne;
+      plan.push({ kind: "proc", r, set, op: "日時を直す", qty: "", note: `開始 ${s}→${ns}${e ? `・完了 ${e}→${ne}` : ""}` });
     } else if (a.op === "ship") {
       // 分納：工程は作業中のまま、出荷だけ記録する（何回でも）
       if (e) {
@@ -473,7 +553,8 @@ export async function applyActs(db: Db, p: { acts: Act[]; worker: string; accoun
         comment: "", source_key: "", recorded_at: now, account: who, canceled_at: "", canceled_by: "", op_id: opId, machine: pl.f.mc, defect_reason: "",
       };
       if (pl.op === "作業の記録") {
-        x.ended_at = when;
+        x.started_at = pl.f.s || when;
+        x.ended_at = pl.f.e || when;
         x.good_qty = pl.f.qty;
         x.defect_qty = pl.f.ng;
         x.comment = pl.f.memo;
@@ -484,8 +565,9 @@ export async function applyActs(db: Db, p: { acts: Act[]; worker: string; accoun
       what = [pl.set.started_at ? "工程も開始" : "", wNote(x)].filter(Boolean).join(" ");
     }
     if (pl.op === "コメント") what = r.comment;
+    if (pl.op === "開始" || pl.op === "日時を直す") what = pl.note || "";
     if (pl.op === "完了")
-      what = [pl.set.done_at && pl.set.done_at !== when ? `完了日を指定（${pl.set.done_at}）` : "", r.defect_qty ? "不良 " + r.defect_qty + (r.defect_reason ? `（${r.defect_reason}）` : "") : "", pl.set.comment || ""].filter(Boolean).join(" ");
+      what = [pl.note || (pl.set.done_at && pl.set.done_at !== when ? `完了日を指定（${pl.set.done_at}）` : ""), r.defect_qty ? "不良 " + r.defect_qty + (r.defect_reason ? `（${r.defect_reason}）` : "") : "", pl.set.comment || ""].filter(Boolean).join(" ");
     if (role && pl.op === "完了" && role.prod === pid) {
       // 出荷の1つ手前が終わった：製品が増える（在庫から出した品目は増やさない）
       if (ships.some((x) => x.item_id === iid && x.from_stock === "1")) what = "在庫から出した品目なので、製品は増やさない";
