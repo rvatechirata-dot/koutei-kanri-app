@@ -62,6 +62,7 @@ export default function ProcPanel({
   send,
   onClose,
   onMemoSaved,
+  extra,
 }: {
   it: BoardItem;
   p: BoardProc;
@@ -72,6 +73,8 @@ export default function ProcPanel({
   onClose: () => void;
   /** 案件メモ欄で書いたあとに画面を読み直す */
   onMemoSaved?: () => void;
+  /** 見出しの下に足すもの（ガントから開いたときの「予定を直す」・作業者を選ぶ欄など。2026-12-14） */
+  extra?: React.ReactNode;
 }) {
   const role = stockRole(it.kubun, it.procs);
   const isShip = role?.ship === p.id;
@@ -131,6 +134,8 @@ export default function ProcPanel({
             閉じる
           </button>
         </div>
+
+        {extra}
 
         {started && <TimeFix key={`${p.started_at}|${p.done_at}`} p={p} isShip={isShip} busy={busy} run={run} />}
 

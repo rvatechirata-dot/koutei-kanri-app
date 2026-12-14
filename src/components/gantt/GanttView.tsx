@@ -2,7 +2,7 @@
 
 /**
  * ガント（4段目）。横棒＝工程の「開始予定〜納期」。色と字で まだ／中（作業中）／済（完了）／遅れ（納期すぎで終わっていない）。
- * 土日・休日は灰色、今日は青い縦線。棒を押すと（管理者だけ）開始予定・納期を直せる。
+ * 土日・休日は灰色、今日は青い縦線。棒を押すと工程の大きい画面（開始・完了）。管理者はそこから開始予定・納期を直せる。
  * 上の帯の「前後の工程も連動する」（初めはオン）：小窓・引っぱる・まとめてずらす のどれで動かしても、動かした向きで決める。
  *   遅らせた → 同じ品目の後ろの工程だけ、早めた → 前の工程だけ を、納期を動かした日数だけずらす（まだ終わっていないもの。出荷も入る）。
  *   右の端で納期だけ延ばす・縮めるときも同じ。オフなら動かした棒だけ。
@@ -21,12 +21,17 @@
  *   「選んだ品目だけ」と「全部」を切り替える。選んだ品目は期間・予定の有無・納品済みに関係なく出す。
  *   選んだ品目だけのとき、さがす欄に入れると下に候補（期間で絞らない・50件まで）が出る。選んだ品目はアドレスの ?items= に入れる。
  *   工程一覧でチェックした品目の「ガントで見る」からも、この形で開く。
+ * 開始・完了（2026-12-14 川﨑部長「ガントの画面でも工程を開始・完了できるように」）：棒を押すと、工程一覧と同じ工程の大きい画面（ProcPanel）が開き、
+ *   だれでも開始・作業・完了を押せる（過去の日時も同じ）。管理者は、その画面の「開始予定・納期を直す」から今までの日付の小窓へ。
+ *   引っぱる・Ctrl/Shift で複数選ぶ・「複数選ぶ」は今までどおり管理者だけ。
  * （2026-11-11 夕方まであった「前の工程もずらす」「後ろの工程もずらす」の2つは、向きで決める上の1つにまとめた）
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Board, BoardItem, BoardProc } from "@/lib/kotei/board";
 import { todayJst } from "@/lib/kotei/time";
 import { isItemDone } from "@/lib/kotei/rules";
+import ProcPanel, { type Send } from "@/components/board/ProcPanel";
+import type { Act } from "@/lib/kotei/acts";
 
 type Me = { name: string; named: boolean; admin: boolean };
 const DAY_W = 32; // 1日の幅（px）
@@ -222,6 +227,24 @@ export default function GanttView() {
     }
   }, [pick]);
   const [edit, setEdit] = useState<{ it: BoardItem; p: BoardProc } | null>(null);
+  /** 開いている工程の大きい画面（開始・完了）。保存のあと読み直した中身で出すので、IDで持つ */
+  const [panel, setPanel] = useState<{ item: string; pid: string } | null>(null);
+  /** 共有メールのときに端末で選んだ作業者（工程一覧と同じ覚え方） */
+  const [wpick, setWpickState] = useState<string>(() => {
+    try {
+      return typeof window === "undefined" ? "" : localStorage.getItem("koutei:worker") || "";
+    } catch {
+      return "";
+    }
+  });
+  const setWpick = (v: string) => {
+    setWpickState(v);
+    try {
+      localStorage.setItem("koutei:worker", v);
+    } catch {
+      // 覚えられなくても動く
+    }
+  };
   const [msg, setMsg] = useState<{ text: string; bad?: boolean } | null>(null);
   /** 複数選んだ棒（工程ID） */
   const [selRaw, setSel] = useState<Set<string>>(new Set());
@@ -261,6 +284,8 @@ export default function GanttView() {
    * 縦も横もこの1つの枠で動かすようにし、枠の高さは画面の下の端までにする。日付の見出しと品目の欄は動かしても残す。
    */
   const boxRef = useRef<HTMLDivElement | null>(null);
+  /** 選んだ棒をまとめて動かす帯（画面の下に固定）。枠の高さから、この帯の高さだけ引く */
+  const barRef = useRef<HTMLDivElement | null>(null);
   const [boxH, setBoxH] = useState(600);
 
   const load = useCallback(
@@ -541,7 +566,10 @@ export default function GanttView() {
           .map((c) => c.getBoundingClientRect().bottom)
       );
       const below = Math.max(0, last - boxBottom);
-      setBoxH(Math.max(320, window.innerHeight - top - below - (sel.size ? 200 : 0)));
+      // 2026-12-14 川﨑部長「Shift で複数選ぶと下に空白が出て邪魔」：前は下の余白（pb-48）と決め打ちの200を両方引いて、
+      // 帯の高さの倍ほど空いていた。今は下に固定で出る帯の実際の高さ（＋すき間）だけを引く
+      const bar = barRef.current ? barRef.current.getBoundingClientRect().height + 12 : 0;
+      setBoxH(Math.max(320, window.innerHeight - top - below - bar));
     };
     fit();
     window.addEventListener("resize", fit);
@@ -550,13 +578,41 @@ export default function GanttView() {
 
   if (!board) return <p className="py-8 text-base text-ink-sub">{msg?.text || "読み込み中…"}</p>;
   const admin = board.me.admin;
+  const worker = board.me.named ? board.me.name : wpick;
+  const send: Send = async (acts: Act[], doneMsg: string) => {
+    if (!worker) {
+      setMsg({ text: "工程の画面の上で作業者を選んでから押してください。", bad: true });
+      return false;
+    }
+    try {
+      const r = await fetch("/api/acts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ acts, worker: board.me.named ? undefined : wpick, opId: Date.now().toString(36) + Math.random().toString(36).slice(2, 8) }),
+      });
+      const j = (await r.json()) as { error?: string; skipped?: string[] };
+      if (!r.ok) {
+        setMsg({ text: (j.error || `保存できませんでした（${r.status}）`) + "（何も保存されていません）", bad: true });
+        await load();
+        return false;
+      }
+      setMsg({ text: [doneMsg, ...(j.skipped ?? [])].join("\n") });
+      await load();
+      return true;
+    } catch {
+      setMsg({ text: "通信できませんでした。保存されたか分からないので、画面を読み直して確かめてください。", bad: true });
+      return false;
+    }
+  };
+  const panelIt = panel ? board.items.find((x) => x.id === panel.item) : undefined;
+  const panelP = panelIt?.procs.find((x) => x.id === panel?.pid);
   const SUB = "min-h-11 rounded-lg border border-accent bg-white px-3 text-base font-bold text-accent";
   const width = LEFT_W + span * DAY_W;
 
   return (
     // 2026-12-01 川﨑部長「ガントの縦の窓が狭い」：上の帯を1段に詰め（見出しも帯の中・さがす欄の説明は欄の中・使い方は畳む）、
     // 横は画面の幅いっぱいまで広げる（ほかの画面の最大幅 96rem を超えてよい。左右に 1.5rem あける）
-    <div className={`mx-[calc(50%-50vw+1.5rem)] ${sel.size ? "pb-48" : ""}`}>
+    <div className="mx-[calc(50%-50vw+1.5rem)]">
       {msg && (
         <p role="status" className={`mb-2 whitespace-pre-wrap rounded border bg-white p-2 text-base ${msg.bad ? "border-danger text-danger" : "border-ok"}`}>
           {msg.text}
@@ -646,9 +702,10 @@ export default function GanttView() {
           <summary className="flex min-h-11 cursor-pointer items-center rounded-lg border border-accent bg-white px-4 text-base font-bold text-accent">使い方</summary>
           <div className="absolute right-0 z-40 mt-1 w-[32rem] max-w-[90vw] rounded-lg border border-line bg-white p-4 text-base shadow-lg">
             <p>棒＝開始予定〜納期。灰色の列は土日・休日。今日は青い縦線。</p>
+            <p className="mt-2">棒を押すと、工程一覧と同じ工程の画面が開き、開始・作業・完了を押せます（過去の日時でも入れられます）。</p>
             {admin ? (
               <p className="mt-2">
-                棒を押すと予定を直せます。パソコンのマウスなら棒を左右に引っぱっても動きます（右の端をつかむと納期だけ）。何本かまとめて動かすときは、Ctrl（か Shift）を押しながら押すか、「複数選ぶ」を入れて押します（前へは −3 のように入れます）。
+                予定を直すときは、その画面の「📅 開始予定・納期を直す」を押します。パソコンのマウスなら棒を左右に引っぱっても動きます（右の端をつかむと納期だけ）。何本かまとめて動かすときは、Ctrl（か Shift）を押しながら押すか、「複数選ぶ」を入れて押します（前へは −3 のように入れます）。
                 「前後の工程も連動」：遅らせると後ろの工程、早めると前の工程が同じだけずれます。
               </p>
             ) : (
@@ -716,6 +773,7 @@ export default function GanttView() {
       )}
       {admin && sel.size > 0 && (
         <div
+          ref={barRef}
           role="region"
           aria-label="選んだ棒をまとめて動かす"
           className="fixed inset-x-4 bottom-2 z-30 mx-auto flex max-w-4xl flex-wrap items-center gap-2 rounded-lg border-2 border-accent bg-white p-4 shadow-lg"
@@ -795,12 +853,12 @@ export default function GanttView() {
               onGrab={startDrag}
               onPick={(p, multi) => {
                 if (dragged.current) return;
-                if (multi || selMode) {
+                if (admin && (multi || selMode)) {
                   if (p.done_at) return setMsg({ text: `${p.name}は完了しているので、まとめて動かす方には入れません。`, bad: true });
                   return toggle(p.id);
                 }
                 setSel(new Set());
-                setEdit({ it, p });
+                setPanel({ item: it.id, pid: p.id });
               }}
             />
             </div>
@@ -815,6 +873,50 @@ export default function GanttView() {
           {drag.k > 0 ? "+" : ""}
           {drag.k}日{drag.k === 0 ? "（動かさない）" : ""}
         </div>
+      )}
+
+      {panelIt && panelP && (
+        <ProcPanel
+          it={panelIt}
+          p={panelP}
+          me={board.me}
+          worker={worker}
+          lists={board.lists}
+          send={send}
+          onClose={() => setPanel(null)}
+          onMemoSaved={() => load()}
+          extra={
+            <div className="mt-3 flex flex-wrap items-center gap-3 rounded-lg bg-card p-2 text-base">
+              {board.me.named ? (
+                <span>
+                  作業者：<b>{board.me.name}</b>（ログインした人）
+                </span>
+              ) : (
+                <label className={`flex items-center gap-2 rounded p-1 ${wpick ? "" : "border-2 border-danger"}`}>
+                  作業者（共有のメールなので選んでください）
+                  <select value={wpick} onChange={(e) => setWpick(e.target.value)} className="min-h-11 rounded border border-ink-sub bg-white px-2 text-base">
+                    <option value="">（選ぶ）</option>
+                    {board.lists.workers.map((w) => (
+                      <option key={w}>{w}</option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              {admin && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPanel(null);
+                    setEdit({ it: panelIt, p: panelP });
+                  }}
+                  className="ml-auto min-h-11 rounded-lg border border-accent bg-white px-3 text-base font-bold text-accent"
+                >
+                  📅 開始予定・納期を直す
+                </button>
+              )}
+            </div>
+          }
+        />
       )}
 
       {edit && (
@@ -944,12 +1046,11 @@ function GRow({
             <button
               key={p.id}
               type="button"
-              disabled={!admin}
               aria-pressed={admin ? on : undefined}
               onPointerDown={admin ? (ev) => onGrab(p, ev) : undefined}
               onClick={(ev) => onPick(p, ev.ctrlKey || ev.metaKey || ev.shiftKey)}
               title={`${p.name}\n開始予定 ${p.plan_start || "－"}\n納期 ${p.due || "－"}${p.done_at ? `\n完了 ${p.done_at}` : ""}`}
-              className={`absolute flex items-center overflow-hidden rounded border px-1 text-left text-sm whitespace-nowrap ${cls} ${on ? "outline outline-4 outline-accent" : ""} ${dragging ? "z-10 opacity-80 shadow-lg" : ""} ${admin ? "cursor-grab select-none" : "cursor-default"}`}
+              className={`absolute flex items-center overflow-hidden rounded border px-1 text-left text-sm whitespace-nowrap ${cls} ${on ? "outline outline-4 outline-accent" : ""} ${dragging ? "z-10 opacity-80 shadow-lg" : ""} ${admin ? "cursor-grab select-none" : "cursor-pointer"}`}
               style={{ top: 4 + k * 40, left, width: Math.max(w, DAY_W), height: 36 }}
             >
               {on && <span className="mr-1 font-bold text-accent">✓選</span>}
