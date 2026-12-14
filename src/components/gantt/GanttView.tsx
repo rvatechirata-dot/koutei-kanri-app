@@ -191,41 +191,68 @@ const readPickUrl = (): string[] => {
   }
 };
 
+/** アドレスの ?key= の値（無ければ空）。2026-12-14 さがす・期間・予定なし・選んだ棒もアドレスに入れる */
+const readUrl = (key: string): string => {
+  if (typeof window === "undefined") return "";
+  try {
+    return new URLSearchParams(window.location.search).get(key) ?? "";
+  } catch {
+    return "";
+  }
+};
+const readList = (key: string): string[] => [...new Set(readUrl(key).split(",").map((x) => x.trim()).filter(Boolean))];
+
 export default function GanttView() {
   const today = todayJst();
   const [board, setBoard] = useState<(Board & { me: Me }) | null>(null);
   const [hol, setHol] = useState<Set<string>>(new Set());
-  const [span, setSpan] = useState(31);
+  const [span, setSpan] = useState(() => Number(readUrl("span")) || 31);
   const [start, setStart] = useState(() => addDays(today, -3));
-  const [q, setQ] = useState("");
-  const [noPlan, setNoPlan] = useState(false);
+  const [q, setQ] = useState(() => readUrl("q"));
+  const [noPlan, setNoPlan] = useState(() => readUrl("noplan") === "1");
   /**
    * 自由に選んだ品目（2026-12-01 川﨑部長「検索に引っかかった案件しか入らない」）。品目のIDを選んだ順に持つ。
    * アドレスの ?items=ID,ID に入れる（ブックマーク・LINE WORKS で同じ組み合わせを開ける。工程一覧の「ガントで見る」もここへ来る）。
    * only＝「選んだ品目だけ」を見ているか。アドレスに品目が入っていれば、開いた直後から選んだ品目だけ。
    */
   const [pick, setPick] = useState<string[]>(readPickUrl);
-  const [only, setOnly] = useState(() => readPickUrl().length > 0);
+  const [only, setOnly] = useState(() => readPickUrl().length > 0 && readUrl("only") !== "0");
   const pickSet = useMemo(() => new Set(pick), [pick]);
   const togglePick = (id: string) => {
     const n = pickSet.has(id) ? pick.filter((x) => x !== id) : [...pick, id];
     setPick(n);
     if (!n.length) setOnly(false);
   };
+  /** 複数選んだ棒（工程ID）。アドレスの ?sel= から始める */
+  const [selRaw, setSel] = useState<Set<string>>(() => new Set(readList("sel")));
+  /**
+   * 見ている形をアドレスに入れる（2026-12-14 川﨑部長「ブックマークにさがす条件・複数選択も残したい」）：
+   *   q＝さがす・span＝期間の日数・noplan＝予定なしも出す・items＝選んだ品目（only=0 は「全部」を見ている）・sel＝選んだ棒。
+   *   ブックマークすると同じ形で開く。始まりの日は入れない（開いた日から数える）。
+   */
   useEffect(() => {
     try {
       const u = new URL(window.location.href);
-      u.searchParams.delete("items");
-      // 区切りの「,」を %2C にしない（アドレスを見て分かるように）
+      ["q", "span", "noplan", "items", "only", "sel"].forEach((k) => u.searchParams.delete(k));
       const rest = u.searchParams.toString();
-      const items = pick.length ? `items=${pick.map(encodeURIComponent).join(",")}` : "";
-      const qs = [rest, items].filter(Boolean).join("&");
+      // 区切りの「,」を %2C にしない（アドレスを見て分かるように）
+      const list = (k: string, v: string[]) => (v.length ? `${k}=${v.map(encodeURIComponent).join(",")}` : "");
+      const parts = [
+        rest,
+        q.trim() ? `q=${encodeURIComponent(q.trim())}` : "",
+        span !== 31 ? `span=${span}` : "",
+        noPlan ? "noplan=1" : "",
+        list("items", pick),
+        pick.length && !only ? "only=0" : "",
+        list("sel", [...selRaw]),
+      ];
+      const qs = parts.filter(Boolean).join("&");
       const url = u.pathname + (qs ? `?${qs}` : "") + u.hash;
       if (url !== window.location.pathname + window.location.search + window.location.hash) window.history.replaceState(window.history.state, "", url);
     } catch {
       // 書き換えられなくても選ぶのは動く
     }
-  }, [pick]);
+  }, [pick, q, span, noPlan, only, selRaw]);
   const [edit, setEdit] = useState<{ it: BoardItem; p: BoardProc } | null>(null);
   /** 開いている工程の大きい画面（開始・完了）。保存のあと読み直した中身で出すので、IDで持つ */
   const [panel, setPanel] = useState<{ item: string; pid: string } | null>(null);
@@ -246,8 +273,6 @@ export default function GanttView() {
     }
   };
   const [msg, setMsg] = useState<{ text: string; bad?: boolean } | null>(null);
-  /** 複数選んだ棒（工程ID） */
-  const [selRaw, setSel] = useState<Set<string>>(new Set());
   /** 「複数選ぶ」を入れているか（タブレット用。入れると棒を押すたびに選ぶ・外す） */
   const [selMode, setSelMode] = useState(false);
   const [shiftN, setShiftN] = useState("1");
@@ -544,7 +569,7 @@ export default function GanttView() {
   const copyUrl = async () => {
     try {
       await navigator.clipboard.writeText(window.location.href);
-      setMsg({ text: "このガントのアドレスをコピーしました。ブックマークや LINE WORKS に貼ると、同じ品目の組み合わせで開けます。" });
+      setMsg({ text: "このガントのアドレスをコピーしました。ブックマークや LINE WORKS に貼ると、同じ さがす・期間・品目の組み合わせ・選んだ棒で開けます。" });
     } catch {
       setMsg({ text: "コピーできませんでした。ブラウザの上のアドレスを選んでコピーしてください。", bad: true });
     }
@@ -568,8 +593,9 @@ export default function GanttView() {
       const below = Math.max(0, last - boxBottom);
       // 2026-12-14 川﨑部長「Shift で複数選ぶと下に空白が出て邪魔」：前は下の余白（pb-48）と決め打ちの200を両方引いて、
       // 帯の高さの倍ほど空いていた。今は下に固定で出る帯の実際の高さ（＋すき間）だけを引く
-      const bar = barRef.current ? barRef.current.getBoundingClientRect().height + 12 : 0;
-      setBoxH(Math.max(320, window.innerHeight - top - below - bar));
+      // （同日・2回目「まだ2列分ある。1列分に」）版の表示などの下の物と帯を足さず、大きい方だけあける（帯は下の物の上に重ねる）
+      const bar = barRef.current ? barRef.current.getBoundingClientRect().height + 8 : 0;
+      setBoxH(Math.max(320, window.innerHeight - top - Math.max(below, bar)));
     };
     fit();
     window.addEventListener("resize", fit);
@@ -776,7 +802,7 @@ export default function GanttView() {
           ref={barRef}
           role="region"
           aria-label="選んだ棒をまとめて動かす"
-          className="fixed inset-x-4 bottom-2 z-30 mx-auto flex max-w-4xl flex-wrap items-center gap-2 rounded-lg border-2 border-accent bg-white p-4 shadow-lg"
+          className="fixed inset-x-4 bottom-1 z-30 mx-auto flex max-w-6xl flex-wrap items-center gap-2 rounded-lg border-2 border-accent bg-white px-3 py-1 shadow-lg"
         >
           <b className="text-base">{sel.size}本 選んでいます</b>
           <button type="button" disabled={busy} onClick={() => shiftSelected(-1)} className={`${SUB} disabled:opacity-50`}>
@@ -803,7 +829,7 @@ export default function GanttView() {
           >
             ずらす
           </button>
-          <span className="text-sm text-ink-sub">
+          <span className="max-w-64 text-sm leading-tight text-ink-sub">
             {work ? "休日を数えない" : "カレンダーの日数"}
             {link ? "・前後の工程も連動（＋は後ろ・−は前）" : "・選んだ棒だけ"}
           </span>
