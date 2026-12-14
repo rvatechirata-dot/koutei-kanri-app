@@ -31,6 +31,9 @@ import type { Board, BoardItem, BoardProc } from "@/lib/kotei/board";
 import { todayJst } from "@/lib/kotei/time";
 import { isItemDone } from "@/lib/kotei/rules";
 import ProcPanel, { type Send } from "@/components/board/ProcPanel";
+import MemoBox, { MemoMarks } from "@/components/board/MemoBox";
+import CaseQuickEdit from "@/components/board/CaseQuickEdit";
+import Link from "next/link";
 import type { Act } from "@/lib/kotei/acts";
 
 type Me = { name: string; named: boolean; admin: boolean };
@@ -256,6 +259,14 @@ export default function GanttView() {
   const [edit, setEdit] = useState<{ it: BoardItem; p: BoardProc } | null>(null);
   /** 開いている工程の大きい画面（開始・完了）。保存のあと読み直した中身で出すので、IDで持つ */
   const [panel, setPanel] = useState<{ item: string; pid: string } | null>(null);
+  /** 品目の欄を押して開いた品目（ノウハウ・備考・案件メモを下に出す。2026-12-14 川﨑部長） */
+  const [openIds, setOpenIds] = useState<Set<string>>(new Set());
+  /** 案件メモを書く小窓で開いている品目のID */
+  const [memoFor, setMemoFor] = useState<string | null>(null);
+  /** 品目の欄をダブルクリックして、案件を直す小窓で開いている品目のID（管理者だけ。2026-12-14 川﨑部長） */
+  const [caseFor, setCaseFor] = useState<string | null>(null);
+  /** 枠の見えている幅（開いた品目の中身を横いっぱいに出すため） */
+  const [boxW, setBoxW] = useState(1200);
   /** 共有メールのときに端末で選んだ作業者（工程一覧と同じ覚え方） */
   const [wpick, setWpickState] = useState<string>(() => {
     try {
@@ -596,6 +607,7 @@ export default function GanttView() {
       // （同日・2回目「まだ2列分ある。1列分に」）版の表示などの下の物と帯を足さず、大きい方だけあける（帯は下の物の上に重ねる）
       const bar = barRef.current ? barRef.current.getBoundingClientRect().height + 8 : 0;
       setBoxH(Math.max(320, window.innerHeight - top - Math.max(below, bar)));
+      setBoxW(el.clientWidth);
     };
     fit();
     window.addEventListener("resize", fit);
@@ -605,6 +617,8 @@ export default function GanttView() {
   if (!board) return <p className="py-8 text-base text-ink-sub">{msg?.text || "読み込み中…"}</p>;
   const admin = board.me.admin;
   const worker = board.me.named ? board.me.name : wpick;
+  const caseIt = caseFor ? board.items.find((x) => x.id === caseFor) ?? null : null;
+  const memoIt = memoFor ? board.items.find((x) => x.id === memoFor) ?? null : null;
   const send: Send = async (acts: Act[], doneMsg: string) => {
     if (!worker) {
       setMsg({ text: "工程の画面の上で作業者を選んでから押してください。", bad: true });
@@ -870,6 +884,21 @@ export default function GanttView() {
               picked={pickSet.has(it.id)}
               cand={cand}
               onTogglePick={() => togglePick(it.id)}
+              open={openIds.has(it.id)}
+              onToggleOpen={() =>
+                setOpenIds((cur) => {
+                  const n = new Set(cur);
+                  if (n.has(it.id)) n.delete(it.id);
+                  else n.add(it.id);
+                  return n;
+                })
+              }
+              infoW={Math.min(width, boxW)}
+              onMemo={() => setMemoFor(it.id)}
+              onEditCase={() => {
+                if (!admin) return setMsg({ text: "案件を直すのは管理者だけです。", bad: true });
+                setCaseFor(it.id);
+              }}
               days={days}
               today={today}
               isOff={isOff}
@@ -951,6 +980,61 @@ export default function GanttView() {
         />
       )}
 
+      {caseIt && (
+        <div role="dialog" aria-label="案件を直す" className="fixed inset-x-4 top-16 bottom-4 z-40 mx-auto flex max-w-3xl flex-col rounded-lg border-2 border-accent bg-white shadow-lg">
+          <div className="flex flex-wrap items-center gap-2 border-b border-line p-3">
+            <p className="min-w-0 flex-1 text-base font-bold">
+              案件を直す：{caseIt.mgmt_no}　{caseIt.drawing_no} {caseIt.name}
+            </p>
+            <Link href={`/cases?id=${encodeURIComponent(caseIt.case_id)}`} className="inline-flex min-h-11 items-center rounded-lg border border-accent bg-white px-4 text-base font-bold text-accent">
+              別画面で（品目・工程の並びも）
+            </Link>
+            <button type="button" onClick={() => setCaseFor(null)} className="min-h-11 rounded-lg border border-accent bg-white px-4 text-base font-bold text-accent">
+              閉じる
+            </button>
+          </div>
+          <div className="overflow-auto p-3">
+            <CaseQuickEdit
+              key={caseIt.id}
+              it={caseIt}
+              onClose={() => setCaseFor(null)}
+              onSaved={async (m) => {
+                setCaseFor(null);
+                setMsg({ text: m });
+                await load();
+              }}
+            />
+          </div>
+        </div>
+      )}
+
+      {memoIt && (
+        <div role="dialog" aria-label="案件メモ" className="fixed inset-x-4 top-16 bottom-4 z-40 mx-auto flex max-w-3xl flex-col rounded-lg border-2 border-accent bg-white shadow-lg">
+          <div className="flex items-center gap-2 border-b border-line p-3">
+            <p className="min-w-0 flex-1 text-base font-bold">
+              {memoIt.mgmt_no}　{memoIt.drawing_no} {memoIt.name}
+            </p>
+            <button type="button" onClick={() => setMemoFor(null)} className="min-h-11 rounded-lg border border-accent bg-white px-4 text-base font-bold text-accent">
+              閉じる
+            </button>
+          </div>
+          <div className="overflow-auto p-3">
+            {!board.me.named && (
+              <label className={`mb-2 flex items-center gap-2 rounded p-1 text-base ${wpick ? "" : "border-2 border-danger"}`}>
+                書く人（共有のメールなので選んでください）
+                <select value={wpick} onChange={(e) => setWpick(e.target.value)} className="min-h-11 rounded border border-ink-sub bg-white px-2 text-base">
+                  <option value="">（選ぶ）</option>
+                  {board.lists.workers.map((w) => (
+                    <option key={w}>{w}</option>
+                  ))}
+                </select>
+              </label>
+            )}
+            <MemoBox it={memoIt} me={board.me} worker={worker} onSaved={() => load()} />
+          </div>
+        </div>
+      )}
+
       {edit && (
         <EditBox
           it={edit.it}
@@ -974,6 +1058,11 @@ function GRow({
   picked,
   cand,
   onTogglePick,
+  open,
+  onToggleOpen,
+  infoW,
+  onMemo,
+  onEditCase,
   days,
   today,
   isOff,
@@ -988,6 +1077,14 @@ function GRow({
   picked: boolean;
   cand: boolean;
   onTogglePick: () => void;
+  /** 品目の欄を押して、ノウハウ・備考・案件メモを下に出しているか */
+  open: boolean;
+  onToggleOpen: () => void;
+  /** 開いた中身の幅（枠の見えている幅） */
+  infoW: number;
+  onMemo: () => void;
+  /** 品目の欄をダブルクリック＝案件を直す */
+  onEditCase: () => void;
   days: string[];
   today: string;
   isOff: (d: string) => boolean;
@@ -1021,20 +1118,43 @@ function GRow({
       ends[k] = e < s ? s : e;
       lane.set(p.id, k);
     });
-  const h = Math.max(1, ends.length) * 40 + 8;
+  // 上に緑の線（初工程の始まり〜最終工程の終わり。2026-12-14 川﨑部長）を引くので、棒は4px下げる
+  const TOP = 8;
+  const h = Math.max(1, ends.length) * 40 + TOP + 4;
+  const dated = it.procs.filter((p) => p.plan_start || p.due);
+  const spanS = dated.map((p) => (p.plan_start || p.due).slice(0, 10)).sort()[0];
+  const spanE = dated.map((p) => (p.due || p.plan_start).slice(0, 10)).sort().pop();
+  const la = spanS ? Math.max(diffDays(first, spanS), 0) : 0;
+  const lb = spanE ? Math.min(diffDays(first, spanE), days.length - 1) : -1;
+  const showLine = !!spanS && !!spanE && lb >= la && spanE >= first && spanS <= last;
   const done = isItemDone(it.kubun, it.procs);
   return (
-    <div className="flex border-b border-line">
-      {/* 品目の欄（横に動かしても左に残す） */}
-      <div className={`sticky left-0 z-20 flex shrink-0 items-start gap-1 border-r border-line px-2 py-1 ${cand ? "bg-card" : "bg-white"}`} style={{ width: LEFT_W }}>
-        <div className="min-w-0 flex-1">
-          <p className="text-base font-bold">{it.mgmt_no}</p>
+    <div className="border-b border-line">
+    <div className="flex">
+      {/* 品目の欄（横に動かしても左に残す）。押すとノウハウ・備考・案件メモを下に出す（2026-12-14） */}
+      <div className={`sticky left-0 z-20 flex shrink-0 items-start gap-1 border-r border-line px-2 py-1 ${open ? "bg-[#EAF1FB]" : cand ? "bg-card" : "bg-white"}`} style={{ width: LEFT_W }}>
+        <button
+          type="button"
+          // ダブルクリックの2回目の押しでは開け閉めしない（開いたまま案件を直す小窓へ）
+          onClick={(ev) => ev.detail < 2 && onToggleOpen()}
+          onDoubleClick={onEditCase}
+          aria-expanded={open}
+          title={`${open ? "押すと、ノウハウ・備考・案件メモを閉じます" : "押すと、ノウハウ・備考・案件メモを下に出します"}\nダブルクリックで案件を直す（管理者）`}
+          className="min-w-0 flex-1 cursor-pointer rounded text-left hover:bg-[#EAF1FB]"
+        >
+          <p className="text-base font-bold">
+            <span className="mr-1 text-accent" aria-hidden>
+              {open ? "▾" : "▸"}
+            </span>
+            {it.mgmt_no}
+          </p>
           <p className="text-sm text-ink-sub">
             {it.drawing_no} {it.name}
             {it.final_due && `・納期 ${it.final_due.slice(0, 10)}`}
             {done && "・納品済み"}
           </p>
-        </div>
+          <MemoMarks it={it} />
+        </button>
         <button
           type="button"
           onClick={onTogglePick}
@@ -1051,6 +1171,14 @@ function GRow({
           isOff(d) ? <div key={d} className="absolute top-0 bottom-0 bg-card" style={{ left: i * DAY_W, width: DAY_W }} /> : null
         )}
         {today >= first && today <= last && <div className="absolute top-0 bottom-0 w-0.5 bg-accent" style={{ left: diffDays(first, today) * DAY_W + DAY_W / 2 }} aria-hidden />}
+        {showLine && (
+          <div
+            className="absolute rounded bg-ok"
+            style={{ top: 2, height: 4, left: la * DAY_W, width: (lb - la + 1) * DAY_W }}
+            title={`初工程 ${spanS} 〜 最終工程 ${spanE}`}
+            aria-hidden
+          />
+        )}
         {procs.length === 0 && (
           <p className="sticky left-2 top-2 inline-block pt-2 pl-2 text-sm text-ink-sub">{it.procs.some((p) => p.plan_start || p.due) ? "この期間の予定なし" : "予定なし"}</p>
         )}
@@ -1087,7 +1215,7 @@ function GRow({
               onDoubleClick={() => onOpen(p)}
               title={`${p.name}\n開始予定 ${p.plan_start || "－"}\n納期 ${p.due || "－"}${p.done_at ? `\n完了 ${p.done_at}` : ""}`}
               className={`absolute flex items-center overflow-hidden rounded border px-1 text-left text-sm whitespace-nowrap ${cls} ${on ? "outline outline-4 outline-accent" : ""} ${dragging ? "z-10 opacity-80 shadow-lg" : ""} ${admin ? "cursor-grab select-none" : "cursor-pointer"}`}
-              style={{ top: 4 + k * 40, left, width: Math.max(w, DAY_W), height: 36 }}
+              style={{ top: TOP + k * 40, left, width: Math.max(w, DAY_W), height: 36 }}
             >
               {on && <span className="mr-1 font-bold text-accent">✓選</span>}
               {st && <span className="mr-1">{st}</span>}
@@ -1098,6 +1226,54 @@ function GRow({
           );
         })}
       </div>
+    </div>
+    {open && <ItemInfo it={it} w={infoW} onMemo={onMemo} />}
+    </div>
+  );
+}
+
+/**
+ * 品目の欄を押したときに下に出す中身（2026-12-14 川﨑部長「ノウハウ・備考・案件メモが見えるように。もう1件分のスペースまで使ってよい」）。
+ * 横に4つ並べ（ノウハウ・備考・品番の注意・この案件のメモ）、高さは品目1件分ほどに抑えて、長いときはその欄の中で縦に動かす。
+ * 横に動かしても左に残す。メモを書く・全部見るときは小窓（工程一覧と同じ案件メモ欄）。
+ */
+function ItemInfo({ it, w, onMemo }: { it: BoardItem; w: number; onMemo: () => void }) {
+  const box = "min-w-0 flex-1 overflow-auto rounded border border-line bg-white p-1 text-sm whitespace-pre-wrap";
+  const head = "font-bold text-ink-sub";
+  const none = <span className="text-ink-sub">（なし）</span>;
+  const warn = it.dnote?.body ?? "";
+  return (
+    <div className="sticky left-0 flex gap-2 border-t border-line bg-[#EAF1FB] p-2" style={{ width: w, height: 112 }}>
+      <div className={box}>
+        <p className={head}>ノウハウ</p>
+        {it.knowhow.trim() ? it.knowhow : none}
+      </div>
+      <div className={box}>
+        <p className={head}>備考</p>
+        {it.note.trim() ? it.note : none}
+      </div>
+      <div className={`${box} ${warn ? "border-[#B08A00] bg-warn-bg" : ""}`}>
+        <p className={head}>⚠ 品番の注意（{it.drawing_no || "図番なし"}）</p>
+        {warn ? warn : none}
+      </div>
+      <div className={box}>
+        <p className={head}>💬 この案件のメモ（{it.memos.length}件・新しい順）</p>
+        {it.memos.length === 0
+          ? none
+          : it.memos.map((m) => (
+              <p key={m.id} className="border-b border-line py-0.5 last:border-b-0">
+                <b>[{m.kind}]</b> {m.body}
+                <span className="ml-1 text-ink-sub">
+                  {m.created_name || m.created_by} {m.created_at}
+                </span>
+              </p>
+            ))}
+      </div>
+      <button type="button" onClick={onMemo} className="min-h-11 shrink-0 self-start rounded-lg border border-accent bg-white px-3 text-sm font-bold text-accent">
+        ✏ メモを
+        <br />
+        書く・直す
+      </button>
     </div>
   );
 }
