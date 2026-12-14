@@ -33,6 +33,7 @@ import { isItemDone } from "@/lib/kotei/rules";
 import ProcPanel, { type Send } from "@/components/board/ProcPanel";
 import MemoBox, { MemoMarks } from "@/components/board/MemoBox";
 import CaseQuickEdit from "@/components/board/CaseQuickEdit";
+import ProcAddBox from "./ProcAddBox";
 import Link from "next/link";
 import type { Act } from "@/lib/kotei/acts";
 
@@ -87,6 +88,19 @@ function daysBetween(a: string, b: string, work: boolean, isOff: (d: string) => 
     if (!isOff(x)) n += step;
   }
   return n;
+}
+
+/**
+ * 品目の緑の線の範囲＝受注日〜最終納期（YYYY/MM/DD）。2026-12-14 川﨑部長。
+ * 受注日が無ければ工程のいちばん早い日、最終納期が無ければ工程のいちばん遅い日で代わりにする。どちらも無ければ空。
+ */
+function itemSpan(it: BoardItem): [string, string] {
+  const ds = it.procs.flatMap((p) => [p.plan_start, p.due].filter(Boolean).map((x) => x.slice(0, 10))).sort();
+  let s = (it.order_date || "").slice(0, 10) || ds[0] || (it.final_due || "").slice(0, 10);
+  let e = (it.final_due || "").slice(0, 10) || ds[ds.length - 1] || s;
+  if (!/^\d{4}\/\d{2}\/\d{2}$/.test(s) || !/^\d{4}\/\d{2}\/\d{2}$/.test(e)) return ["", ""];
+  if (s > e) [s, e] = [e, s];
+  return [s, e];
 }
 
 type Hit = { it: BoardItem; p: BoardProc };
@@ -265,6 +279,8 @@ export default function GanttView() {
   const [memoFor, setMemoFor] = useState<string | null>(null);
   /** 品目の欄をダブルクリックして、案件を直す小窓で開いている品目のID（管理者だけ。2026-12-14 川﨑部長） */
   const [caseFor, setCaseFor] = useState<string | null>(null);
+  /** 「工程追加」の小窓で開いている品目のID（管理者だけ。2026-12-14 川﨑部長） */
+  const [addFor, setAddFor] = useState<string | null>(null);
   /** 枠の見えている幅（開いた品目の中身を横いっぱいに出すため） */
   const [boxW, setBoxW] = useState(1200);
   /** 共有メールのときに端末で選んだ作業者（工程一覧と同じ覚え方） */
@@ -562,6 +578,9 @@ export default function GanttView() {
     }
     return live
       .filter((it) => {
+        // 受注日〜最終納期が期間にかかる品目は、工程に日程が無くても出す（緑の線だけ。2026-12-14 川﨑部長）
+        const [ls, le] = itemSpan(it);
+        if (ls && le && ls <= end && le >= start) return true;
         const ds = it.procs.flatMap((p) => [p.plan_start, p.due].filter(Boolean).map((x) => x.slice(0, 10)));
         if (!ds.length) return noPlan;
         return ds.some((d) => d >= start && d <= end) || (Math.min(...ds.map(toUtc)) < toUtc(start) && Math.max(...ds.map(toUtc)) > toUtc(end));
@@ -617,6 +636,7 @@ export default function GanttView() {
   if (!board) return <p className="py-8 text-base text-ink-sub">{msg?.text || "読み込み中…"}</p>;
   const admin = board.me.admin;
   const worker = board.me.named ? board.me.name : wpick;
+  const addIt = addFor ? board.items.find((x) => x.id === addFor) ?? null : null;
   const caseIt = caseFor ? board.items.find((x) => x.id === caseFor) ?? null : null;
   const memoIt = memoFor ? board.items.find((x) => x.id === memoFor) ?? null : null;
   const send: Send = async (acts: Act[], doneMsg: string) => {
@@ -752,7 +772,7 @@ export default function GanttView() {
               <p className="mt-2">予定を直せるのは管理者だけです。</p>
             )}
             <p className="mt-2">
-              見たい品目だけを並べるときは、行の左の「＋入れる」を押し、上の「選んだ品目だけ」を押します。選んだ品目は、期間や納品済みに関係なく出ます。「選んだ品目だけ」のときに さがす欄に入れると、下に候補が出ます（＋入れる で足す）。工程一覧でチェックして「ガントで見る」でも開けます。
+              見たい品目だけを並べるときは、行の左の「選択」を押し、上の「選んだ品目だけ」を押します。選んだ品目は、期間や納品済みに関係なく出ます。「選んだ品目だけ」のときに さがす欄に入れると、下に候補が出ます（選択 で足す）。工程一覧でチェックして「ガントで見る」でも開けます。
             </p>
           </div>
         </details>
@@ -876,7 +896,7 @@ export default function GanttView() {
             <div key={it.id}>
               {cand && !rows[i - 1]?.cand && (
                 <p className="sticky left-0 border-b border-line bg-card px-2 py-1 text-sm font-bold" style={{ width: LEFT_W }}>
-                  さがした結果（＋入れる で足す）
+                  さがした結果（選択 で足す）
                 </p>
               )}
             <GRow
@@ -895,6 +915,7 @@ export default function GanttView() {
               }
               infoW={Math.min(width, boxW)}
               onMemo={() => setMemoFor(it.id)}
+              onAddProc={() => setAddFor(it.id)}
               onEditCase={() => {
                 if (!admin) return setMsg({ text: "案件を直すのは管理者だけです。", bad: true });
                 setCaseFor(it.id);
@@ -980,6 +1001,31 @@ export default function GanttView() {
         />
       )}
 
+      {addIt && (
+        <div role="dialog" aria-label="工程追加" className="fixed inset-x-4 top-16 bottom-4 z-40 mx-auto flex max-w-4xl flex-col rounded-lg border-2 border-accent bg-white shadow-lg">
+          <div className="flex flex-wrap items-center gap-2 border-b border-line p-3">
+            <p className="min-w-0 flex-1 text-base font-bold">
+              工程追加・日程を入れる：{addIt.mgmt_no}　{addIt.drawing_no} {addIt.name}
+            </p>
+            <button type="button" onClick={() => setAddFor(null)} className="min-h-11 rounded-lg border border-accent bg-white px-4 text-base font-bold text-accent">
+              閉じる
+            </button>
+          </div>
+          <div className="overflow-auto p-3">
+            <ProcAddBox
+              key={addIt.id}
+              it={addIt}
+              onClose={() => setAddFor(null)}
+              onSaved={async (m) => {
+                setAddFor(null);
+                setMsg({ text: m });
+                await load();
+              }}
+            />
+          </div>
+        </div>
+      )}
+
       {caseIt && (
         <div role="dialog" aria-label="案件を直す" className="fixed inset-x-4 top-16 bottom-4 z-40 mx-auto flex max-w-3xl flex-col rounded-lg border-2 border-accent bg-white shadow-lg">
           <div className="flex flex-wrap items-center gap-2 border-b border-line p-3">
@@ -1063,6 +1109,7 @@ function GRow({
   infoW,
   onMemo,
   onEditCase,
+  onAddProc,
   days,
   today,
   isOff,
@@ -1085,6 +1132,8 @@ function GRow({
   onMemo: () => void;
   /** 品目の欄をダブルクリック＝案件を直す */
   onEditCase: () => void;
+  /** 「工程追加」（管理者だけ出す） */
+  onAddProc: () => void;
   days: string[];
   today: string;
   isOff: (d: string) => boolean;
@@ -1121,9 +1170,8 @@ function GRow({
   // 上に緑の線（初工程の始まり〜最終工程の終わり。2026-12-14 川﨑部長）を引くので、棒は4px下げる
   const TOP = 8;
   const h = Math.max(1, ends.length) * 40 + TOP + 4;
-  const dated = it.procs.filter((p) => p.plan_start || p.due);
-  const spanS = dated.map((p) => (p.plan_start || p.due).slice(0, 10)).sort()[0];
-  const spanE = dated.map((p) => (p.due || p.plan_start).slice(0, 10)).sort().pop();
+  // 緑の線＝受注日〜最終納期（2026-12-14 同日に「初工程〜最終工程」から変更。工程と合っていなくてよい）
+  const [spanS, spanE] = itemSpan(it);
   const la = spanS ? Math.max(diffDays(first, spanS), 0) : 0;
   const lb = spanE ? Math.min(diffDays(first, spanE), days.length - 1) : -1;
   const showLine = !!spanS && !!spanE && lb >= la && spanE >= first && spanS <= last;
@@ -1155,16 +1203,29 @@ function GRow({
           </p>
           <MemoMarks it={it} />
         </button>
-        <button
-          type="button"
-          onClick={onTogglePick}
-          aria-pressed={picked}
-          aria-label={`${it.mgmt_no}を選んだ品目に入れる`}
-          title={picked ? "選んだ品目から外す" : "選んだ品目に入れる（選んだ品目だけのガントにできます）"}
-          className={`min-h-11 shrink-0 rounded-lg border px-2 text-sm font-bold ${picked ? "border-accent bg-accent text-white" : "border-accent bg-white text-accent"}`}
-        >
-          {picked ? "✓入れた" : "＋入れる"}
-        </button>
+        <div className="flex shrink-0 flex-col gap-1">
+          <button
+            type="button"
+            onClick={onTogglePick}
+            aria-pressed={picked}
+            aria-label={`${it.mgmt_no}を選択する`}
+            title={picked ? "選択を外す" : "選択する（選択した品目だけのガントにできます）"}
+            className={`min-h-11 rounded-lg border px-2 text-sm font-bold ${picked ? "border-accent bg-accent text-white" : "border-accent bg-white text-accent"}`}
+          >
+            {picked ? "✓選択中" : "選択"}
+          </button>
+          {admin && (
+            <button
+              type="button"
+              onClick={onAddProc}
+              aria-label={`${it.mgmt_no}に工程を足す・日程を入れる`}
+              title="日程の入っていない工程に日程を入れる・新しい工程を足す"
+              className="min-h-11 rounded-lg border border-accent bg-white px-2 text-sm font-bold text-accent"
+            >
+              工程追加
+            </button>
+          )}
+        </div>
       </div>
       <div className="relative shrink-0" style={{ width: days.length * DAY_W, height: h }}>
         {days.map((d, i) =>
@@ -1175,7 +1236,7 @@ function GRow({
           <div
             className="absolute rounded bg-ok"
             style={{ top: 2, height: 4, left: la * DAY_W, width: (lb - la + 1) * DAY_W }}
-            title={`初工程 ${spanS} 〜 最終工程 ${spanE}`}
+            title={`受注日 ${it.order_date ? it.order_date.slice(0, 10) : "（なし）"} 〜 最終納期 ${it.final_due ? it.final_due.slice(0, 10) : "（なし）"}`}
             aria-hidden
           />
         )}
