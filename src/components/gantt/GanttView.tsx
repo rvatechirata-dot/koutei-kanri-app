@@ -2,7 +2,7 @@
 
 /**
  * ガント（4段目）。横棒＝工程の「開始予定〜納期」。色と字で まだ／中（作業中）／済（完了）／遅れ（納期すぎで終わっていない）。
- * 土日・休日は灰色、今日は青い縦線。棒を押すと工程の大きい画面（開始・完了）。管理者はそこから開始予定・納期を直せる。
+ * 土日・休日は灰色、今日は青い縦線。棒を1回押すと選ぶ（管理者）、ダブルクリックで工程の大きい画面（開始・完了）。管理者はそこから開始予定・納期を直せる。
  * 上の帯の「前後の工程も連動する」（初めはオン）：小窓・引っぱる・まとめてずらす のどれで動かしても、動かした向きで決める。
  *   遅らせた → 同じ品目の後ろの工程だけ、早めた → 前の工程だけ を、納期を動かした日数だけずらす（まだ終わっていないもの。出荷も入る）。
  *   右の端で納期だけ延ばす・縮めるときも同じ。オフなら動かした棒だけ。
@@ -21,7 +21,7 @@
  *   「選んだ品目だけ」と「全部」を切り替える。選んだ品目は期間・予定の有無・納品済みに関係なく出す。
  *   選んだ品目だけのとき、さがす欄に入れると下に候補（期間で絞らない・50件まで）が出る。選んだ品目はアドレスの ?items= に入れる。
  *   工程一覧でチェックした品目の「ガントで見る」からも、この形で開く。
- * 開始・完了（2026-12-14 川﨑部長「ガントの画面でも工程を開始・完了できるように」）：棒を押すと、工程一覧と同じ工程の大きい画面（ProcPanel）が開き、
+ * 開始・完了（2026-12-14 川﨑部長「ガントの画面でも工程を開始・完了できるように」）：棒をダブルクリックすると（1回押すのは選ぶ・動かす。同日に変更）、工程一覧と同じ工程の大きい画面（ProcPanel）が開き、
  *   だれでも開始・作業・完了を押せる（過去の日時も同じ）。管理者は、その画面の「開始予定・納期を直す」から今までの日付の小窓へ。
  *   引っぱる・Ctrl/Shift で複数選ぶ・「複数選ぶ」は今までどおり管理者だけ。
  * （2026-11-11 夕方まであった「前の工程もずらす」「後ろの工程もずらす」の2つは、向きで決める上の1つにまとめた）
@@ -702,10 +702,10 @@ export default function GanttView() {
           <summary className="flex min-h-11 cursor-pointer items-center rounded-lg border border-accent bg-white px-4 text-base font-bold text-accent">使い方</summary>
           <div className="absolute right-0 z-40 mt-1 w-[32rem] max-w-[90vw] rounded-lg border border-line bg-white p-4 text-base shadow-lg">
             <p>棒＝開始予定〜納期。灰色の列は土日・休日。今日は青い縦線。</p>
-            <p className="mt-2">棒を押すと、工程一覧と同じ工程の画面が開き、開始・作業・完了を押せます（過去の日時でも入れられます）。</p>
+            <p className="mt-2">棒をダブルクリックすると、工程一覧と同じ工程の画面が開き、開始・作業・完了を押せます（過去の日時でも入れられます）。</p>
             {admin ? (
               <p className="mt-2">
-                予定を直すときは、その画面の「📅 開始予定・納期を直す」を押します。パソコンのマウスなら棒を左右に引っぱっても動きます（右の端をつかむと納期だけ）。何本かまとめて動かすときは、Ctrl（か Shift）を押しながら押すか、「複数選ぶ」を入れて押します（前へは −3 のように入れます）。
+                棒を1回押すと、その棒を選びます（下の帯の −1日・＋1日 で動かせます）。日付を入れて直すときは、ダブルクリックで開く画面の「📅 開始予定・納期を直す」を押します。パソコンのマウスなら棒を左右に引っぱっても動きます（右の端をつかむと納期だけ）。何本かまとめて動かすときは、Ctrl（か Shift）を押しながら押すか、「複数選ぶ」を入れて押します（前へは −3 のように入れます）。
                 「前後の工程も連動」：遅らせると後ろの工程、早めると前の工程が同じだけずれます。
               </p>
             ) : (
@@ -857,6 +857,12 @@ export default function GanttView() {
                   if (p.done_at) return setMsg({ text: `${p.name}は完了しているので、まとめて動かす方には入れません。`, bad: true });
                   return toggle(p.id);
                 }
+                // 1回押す＝その棒だけを選ぶ（もう一度押すと外す）。開始・完了はダブルクリック（2026-12-14 川﨑部長「クリックはバーの選択・移動に使う」）
+                if (!admin || p.done_at) return setSel(new Set());
+                setSel((cur) => (cur.size === 1 && cur.has(p.id) ? new Set() : new Set([p.id])));
+              }}
+              onOpen={(p) => {
+                if (dragged.current) return;
                 setSel(new Set());
                 setPanel({ item: it.id, pid: p.id });
               }}
@@ -950,6 +956,7 @@ function GRow({
   drag,
   onGrab,
   onPick,
+  onOpen,
 }: {
   it: BoardItem;
   picked: boolean;
@@ -963,6 +970,8 @@ function GRow({
   drag: Drag | null;
   onGrab: (p: BoardProc, ev: React.PointerEvent<HTMLElement>) => void;
   onPick: (p: BoardProc, multi: boolean) => void;
+  /** ダブルクリック＝工程の大きい画面（開始・完了） */
+  onOpen: (p: BoardProc) => void;
 }) {
   const first = days[0];
   const last = days[days.length - 1];
@@ -1049,6 +1058,7 @@ function GRow({
               aria-pressed={admin ? on : undefined}
               onPointerDown={admin ? (ev) => onGrab(p, ev) : undefined}
               onClick={(ev) => onPick(p, ev.ctrlKey || ev.metaKey || ev.shiftKey)}
+              onDoubleClick={() => onOpen(p)}
               title={`${p.name}\n開始予定 ${p.plan_start || "－"}\n納期 ${p.due || "－"}${p.done_at ? `\n完了 ${p.done_at}` : ""}`}
               className={`absolute flex items-center overflow-hidden rounded border px-1 text-left text-sm whitespace-nowrap ${cls} ${on ? "outline outline-4 outline-accent" : ""} ${dragging ? "z-10 opacity-80 shadow-lg" : ""} ${admin ? "cursor-grab select-none" : "cursor-pointer"}`}
               style={{ top: 4 + k * 40, left, width: Math.max(w, DAY_W), height: 36 }}
