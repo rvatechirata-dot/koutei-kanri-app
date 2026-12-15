@@ -36,6 +36,9 @@
  *     同じ品目の工程が同じ日に続く（L-1 と L-2 を同じ人が同じ日）のは1件に数える。
  *   B 重なりの印：同じ人が同じ日に別の品目も持っている作業者の棒は、赤枠＋「重」。マウスを乗せると相手の品目・工程。
  *   C 1人を目立たせる：負荷の帯の名前・赤いマス・作業者の棒を押すと、その人（マスならその日）の棒だけ濃く、ほかは薄く。もう一度押すか Esc でやめる。
+ *     （上に「仕事○件」の帯を出していたが、押すと画面の位置が下がってダブルクリックできないので、同日にやめた）
+ *   人の並び（同日 川﨑部長「人の負荷のところも非表示・順番入替えできるように」）：上の帯の「👤 人の並び」で、負荷の帯の人を1人ずつ隠す・上下に並べ替える。
+ *     そのパソコンに覚えておく（kotei-gantt-people）。並びを決めていない人は名前の順で後ろに。
  * （2026-11-11 夕方まであった「前の工程もずらす」「後ろの工程もずらす」の2つは、向きで決める上の1つにまとめた）
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -235,6 +238,18 @@ const readPref = (): Opt => {
   }
 };
 
+/** 人の負荷の帯の並び・隠す人（そのパソコンに覚えておく） */
+type People = { order: string[]; hidden: string[] };
+const PEOPLE_KEY = "kotei-gantt-people";
+const readPeople = (): People => {
+  try {
+    const v = JSON.parse(localStorage.getItem(PEOPLE_KEY) || "{}");
+    return { order: Array.isArray(v.order) ? v.order.map(String) : [], hidden: Array.isArray(v.hidden) ? v.hidden.map(String) : [] };
+  } catch {
+    return { order: [], hidden: [] };
+  }
+};
+
 /** 「3」「−2」「－２」などを整数にする（数でなければ 0） */
 const toInt = (v: string) => {
   const n = Number(v.normalize("NFKC").replace(/[−－ー]/g, "-").trim());
@@ -359,6 +374,18 @@ export default function GanttView() {
   const { link, work, wbar, load: showLoad } = opt;
   /** 目立たせている人（day があればその日の棒だけ）。案C */
   const [focus, setFocus] = useState<{ worker: string; day?: string } | null>(null);
+  /** 人の負荷の帯の並び・隠す人 */
+  const [people, setPeopleRaw] = useState<People>(() => (typeof window === "undefined" ? { order: [], hidden: [] } : readPeople()));
+  const setPeople = (v: People) => {
+    setPeopleRaw(v);
+    try {
+      localStorage.setItem(PEOPLE_KEY, JSON.stringify(v));
+    } catch {
+      /* 覚えられなくても動く */
+    }
+  };
+  /** 「人の並び」の小窓を開いているか */
+  const [peopleOpen, setPeopleOpen] = useState(false);
   const setOpt = (v: Partial<Opt>) => {
     const n = { ...opt, ...v };
     setOptRaw(n);
@@ -624,6 +651,28 @@ export default function GanttView() {
     });
     return [...m.entries()].sort((a, b) => a[0].localeCompare(b[0], "ja"));
   }, [liveW, days]);
+  /** 小窓に出す人（全部の品目に出てくる作業者）を、決めた並びで */
+  const peopleAll = useMemo(() => {
+    const names = [...new Set(liveW.map((x) => x.b.worker))];
+    const idx = (n: string) => {
+      const i = people.order.indexOf(n);
+      return i < 0 ? Infinity : i;
+    };
+    return names.sort((a, b) => idx(a) - idx(b) || a.localeCompare(b, "ja"));
+  }, [liveW, people.order]);
+  /** 帯に出す行（隠した人を除き、決めた並びで） */
+  const loadShown = useMemo(() => {
+    const pos = new Map(peopleAll.map((n, i) => [n, i]));
+    return loadRows.filter(([w]) => !people.hidden.includes(w)).sort((a, b) => (pos.get(a[0]) ?? 0) - (pos.get(b[0]) ?? 0));
+  }, [loadRows, peopleAll, people.hidden]);
+  /** 小窓で i 番目の人を d だけ上下に動かす（今の並びをそのまま覚える） */
+  const movePerson = (i: number, d: number) => {
+    const j = i + d;
+    if (j < 0 || j >= peopleAll.length) return;
+    const n = [...peopleAll];
+    [n[i], n[j]] = [n[j], n[i]];
+    setPeople({ ...people, order: n });
+  };
 
   // 読み直して消えた工程・終わった工程は、選んだものに数えない
   const sel = useMemo(() => new Set([...selRaw].filter((id) => byPid.get(id) && !byPid.get(id)!.p.done_at)), [selRaw, byPid]);
@@ -925,6 +974,11 @@ export default function GanttView() {
           <input type="checkbox" checked={showLoad} onChange={(e) => setOpt({ load: e.target.checked })} className="h-5 w-5" />
           人の負荷
         </label>
+        {showLoad && wbar && (
+          <button type="button" onClick={() => setPeopleOpen(!peopleOpen)} aria-expanded={peopleOpen} className={SUB} title="人の負荷の帯の人を隠す・並べ替える">
+            👤 人の並び{people.hidden.length ? `（隠す${people.hidden.length}人）` : ""}
+          </button>
+        )}
         {/* 管理者の道具・件数・使い方（畳んである）も同じ段に（画面が狭ければ折り返す） */}
       {admin && (
         <>
@@ -991,34 +1045,7 @@ export default function GanttView() {
           </div>
         </details>
       </div>
-      {focus && (
-        <div role="status" className="mt-1 flex flex-wrap items-center gap-2 rounded-lg border-2 border-accent bg-white px-2 py-1 text-base">
-          <b>
-            👤 {focus.worker}
-            {focus.day ? ` ${Number(focus.day.slice(5, 7))}/${Number(focus.day.slice(8))}` : ""}
-          </b>
-          {(() => {
-            const xs = liveW.filter((x) => x.b.worker === focus.worker && (!focus.day || (x.b.s <= focus.day && x.b.e >= focus.day)));
-            const shown = new Set(rows.map((r) => r.it.id));
-            const items = [...new Set(xs.map((x) => x.it.id))];
-            const out = items.filter((id) => !shown.has(id));
-            const list = xs
-              .filter(() => !!focus.day)
-              .map((x) => `${x.it.mgmt_no} ${x.b.pname}`)
-              .slice(0, 8);
-            return (
-              <span>
-                {focus.day ? `この日の仕事 ${items.length}件` : `終わっていない仕事 ${items.length}件`}
-                {list.length > 0 && `：${list.join("・")}${xs.length > 8 ? " ほか" : ""}`}
-                {out.length > 0 && <span className="ml-1 text-danger">（うち{out.length}件は今の画面に出ていない品目。さがす欄を空にすると出ます）</span>}
-              </span>
-            );
-          })()}
-          <button type="button" onClick={() => setFocus(null)} className={`${SUB} ml-auto`}>
-            目立たせるのをやめる（Esc）
-          </button>
-        </div>
-      )}
+      {/* 目立たせている人の「仕事○件」の帯は出さない（2026-12-15 川﨑部長「人を押すと位置が変わってダブルクリックできない」）。やめるのは もう一度押す か Esc */}
       {/* 自由に選んだ品目（2026-12-01）。行の「＋入れる」で足し、札の ✕ で外す */}
       {pick.length > 0 && (
         <div className="mt-1 rounded-lg border-2 border-accent bg-white px-2 py-1" role="region" aria-label="選んだ品目">
@@ -1134,9 +1161,9 @@ export default function GanttView() {
               </div>
             ))}
           </div>
-          {showLoad && wbar && loadRows.length > 0 && (
+          {showLoad && wbar && loadShown.length > 0 && (
             <div className="border-b-2 border-ink-sub" role="table" aria-label="人の負荷（日ごとの仕事の数）">
-              {loadRows.map(([who, dm]) => {
+              {loadShown.map(([who, dm]) => {
                 const on = focus?.worker === who;
                 return (
                   <div key={who} className="flex" role="row">
@@ -1429,6 +1456,53 @@ export default function GanttView() {
               </label>
             )}
             <MemoBox it={memoIt} me={board.me} worker={worker} onSaved={() => load()} />
+          </div>
+        </div>
+      )}
+
+      {peopleOpen && (
+        <div role="dialog" aria-label="人の並び・表示" className="fixed top-24 right-4 z-40 flex max-h-[80vh] w-[22rem] max-w-[92vw] flex-col rounded-lg border-2 border-accent bg-white shadow-lg">
+          <div className="flex items-center gap-2 border-b border-line p-2">
+            <p className="flex-1 text-base font-bold">👤 人の並び・表示</p>
+            <button type="button" onClick={() => setPeopleOpen(false)} className={SUB}>
+              閉じる
+            </button>
+          </div>
+          <p className="px-2 pt-1 text-sm text-ink-sub">チェックを外すと帯に出しません。▲▼で並べ替え。このパソコンに覚えます。</p>
+          <ul className="overflow-auto p-2">
+            {peopleAll.map((n, i) => {
+              const hid = people.hidden.includes(n);
+              return (
+                <li key={n} className="flex items-center gap-1 border-b border-line py-0.5">
+                  <label className="flex min-h-11 flex-1 items-center gap-2 text-base">
+                    <input
+                      type="checkbox"
+                      checked={!hid}
+                      onChange={() => setPeople({ ...people, hidden: hid ? people.hidden.filter((x) => x !== n) : [...people.hidden, n] })}
+                      className="h-5 w-5"
+                    />
+                    <span className={hid ? "text-ink-sub line-through" : ""}>{n}</span>
+                  </label>
+                  <button type="button" disabled={i === 0} onClick={() => movePerson(i, -1)} aria-label={`${n}を上へ`} className="min-h-11 min-w-11 rounded-lg border border-accent bg-white text-base font-bold text-accent disabled:opacity-30">
+                    ▲
+                  </button>
+                  <button type="button" disabled={i === peopleAll.length - 1} onClick={() => movePerson(i, 1)} aria-label={`${n}を下へ`} className="min-h-11 min-w-11 rounded-lg border border-accent bg-white text-base font-bold text-accent disabled:opacity-30">
+                    ▼
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+          <div className="border-t border-line p-2">
+            <button
+              type="button"
+              onClick={() => {
+                if (confirm("人の並びと隠す人を、初め（名前の順・全員出す）に戻します。よろしいですか？")) setPeople({ order: [], hidden: [] });
+              }}
+              className={SUB}
+            >
+              初めに戻す
+            </button>
           </div>
         </div>
       )}
