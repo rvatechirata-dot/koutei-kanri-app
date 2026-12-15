@@ -78,6 +78,17 @@ export interface BoardItem {
   memos: ItemMemo[];
   /** この品番（図面番号）の製作の注意の今の版（一度も書いていなければ null。body が空＝注意なしに戻した） */
   dnote: DrawingNote | null;
+  /** 作業者の予定（ガントの作業者のバー。消していないもの・工程が残っているものだけ。2026-12-15 migration 0004） */
+  wplans: WorkerPlan[];
+}
+
+/** 作業者の予定1つ（工程の期間の一部でも・1工程に何人でも） */
+export interface WorkerPlan {
+  id: string;
+  process_id: string;
+  worker: string;
+  plan_start: string;
+  plan_end: string;
 }
 
 /** 案件メモ欄（2026-11-24・migration 0003） */
@@ -107,7 +118,7 @@ export interface Board {
 }
 
 export async function loadBoard(db: Db): Promise<Board> {
-  const [ver, items, procs, works, imp, mst, shp, memos, dnotes] = await db.batch([
+  const [ver, items, procs, works, imp, mst, shp, memos, dnotes, wps] = await db.batch([
     db.prepare("SELECT value FROM settings WHERE key = 'ver'"),
     db.prepare(
       `SELECT i.id, i.barcode, i.kubun, i.drawing_no, i.name, i.qty, i.final_due, i.hidden, i.knowhow, i.note, i.source, i.case_id,
@@ -132,7 +143,13 @@ export async function loadBoard(db: Db): Promise<Board> {
       `SELECT d.id, d.drawing_no, d.body, d.saved_at, d.saved_name FROM drawing_notes d
         WHERE d.rowid = (SELECT MAX(x.rowid) FROM drawing_notes x WHERE x.drawing_no = d.drawing_no)`
     ),
+    db.prepare("SELECT id, item_id, process_id, worker, plan_start, plan_end FROM worker_plans WHERE canceled_at = '' ORDER BY plan_start, rowid"),
   ]);
+  const wpBy: Record<string, WorkerPlan[]> = {};
+  (wps.results as unknown as (WorkerPlan & { item_id: string })[]).forEach((w) => {
+    const { item_id, ...rest } = w;
+    (wpBy[item_id] ||= []).push(rest);
+  });
   const memosBy: Record<string, ItemMemo[]> = {};
   (memos.results as unknown as (ItemMemo & { item_id: string })[]).forEach((m) => {
     const { item_id, ...rest } = m;
@@ -177,9 +194,11 @@ export async function loadBoard(db: Db): Promise<Board> {
     const { item_id, ...rest } = p;
     (byItem[item_id] ||= []).push({ ...rest, working: working[p.id] ?? [], works: worksBy[p.id] ?? [], shipped: Math.round((shipped[p.id] ?? 0) * 1000) / 1000, ships: shipsBy[p.id] ?? [] });
   });
-  const list = (items.results as unknown as Omit<BoardItem, "procs" | "memos" | "dnote">[]).map((it) => ({
+  const list = (items.results as unknown as Omit<BoardItem, "procs" | "memos" | "dnote" | "wplans">[]).map((it) => ({
     ...it,
     procs: sortProcs(byItem[it.id] ?? []),
+    // 取り込みで工程が消えたものは出さない
+    wplans: (wpBy[it.id] ?? []).filter((w) => (byItem[it.id] ?? []).some((p) => p.id === w.process_id)),
     memos: memosBy[it.id] ?? [],
     dnote: (it.drawing_no.trim() && dnoteBy[it.drawing_no.trim()]) || null,
   }));

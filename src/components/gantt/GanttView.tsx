@@ -24,10 +24,16 @@
  * 開始・完了（2026-12-14 川﨑部長「ガントの画面でも工程を開始・完了できるように」）：棒をダブルクリックすると（1回押すのは選ぶ・動かす。同日に変更）、工程一覧と同じ工程の大きい画面（ProcPanel）が開き、
  *   だれでも開始・作業・完了を押せる（過去の日時も同じ）。管理者は、その画面の「開始予定・納期を直す」から今までの日付の小窓へ。
  *   引っぱる・Ctrl/Shift で複数選ぶ・「複数選ぶ」は今までどおり管理者だけ。
+ * 作業者のバー（2026-12-15 川﨑部長「ガントに作業者のバーも入れたい」「工程のバーの高さ半分・字も小さくて良い」）：
+ *   品目の行の工程の棒の下に、半分の高さの棒で「だれが・いつ」を出す。中身は作業者の予定（worker_plans）で、1工程に何人でも・工程の期間の一部でも入れられる。
+ *   作業者の予定がまだ無い社内の工程は、エムネットの担当（processes.assignee）を点線の棒で工程と同じ期間に出す（ダブルクリックで作業者の予定にできる）。
+ *   作業者の予定はエムネットのCSV取り込みでは変わらない。工程の棒を棒ごと動かすと、その工程の作業者の棒も同じ日数ずれる（サーバーの plan.ts）。
+ *   管理者：作業者の棒を引っぱる（右の端＝終わりだけ・左の端＝始めだけ）・ダブルクリックで作業者・工程・日付を直す／消す。
+ *   上の帯の「作業者のバー」で出す・出さないを切り替える（そのパソコンに覚えておく）。
  * （2026-11-11 夕方まであった「前の工程もずらす」「後ろの工程もずらす」の2つは、向きで決める上の1つにまとめた）
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { Board, BoardItem, BoardProc } from "@/lib/kotei/board";
+import type { Board, BoardItem, BoardProc, WorkerPlan } from "@/lib/kotei/board";
 import { todayJst } from "@/lib/kotei/time";
 import { matchSearch, parseSearch } from "@/lib/kotei/search";
 import { isItemDone } from "@/lib/kotei/rules";
@@ -41,6 +47,10 @@ import type { Act } from "@/lib/kotei/acts";
 type Me = { name: string; named: boolean; admin: boolean };
 const DAY_W = 32; // 1日の幅（px）
 const LEFT_W = 288; // 左の品目の欄の幅（px）
+const BAR_H = 36; // 工程の棒の高さ（px）。段の高さは 40
+const W_LANE = 20; // 作業者の棒の段の高さ（px）。棒は工程の半分の 18（2026-12-15 川﨑部長）
+/** エムネットの担当で「だれでもない」書き方 */
+const NO_WHO = ["", "-", "－", "ー"];
 const SPANS: [number, string][] = [
   [14, "2週"],
   [31, "1か月"],
@@ -104,6 +114,35 @@ function itemSpan(it: BoardItem): [string, string] {
   return [s, e];
 }
 
+/** ガントに出す作業者の棒1本（mnet＝作業者の予定が無いのでエムネットの担当を工程と同じ期間で出しているもの） */
+export type WBar = { id: string; pid: string; pname: string; worker: string; s: string; e: string; mnet: boolean; done: boolean; wp?: WorkerPlan };
+
+/** 品目の作業者の棒を作る。作業者の予定が無い社内の工程は、エムネットの担当を点線で出す */
+function workerBars(it: BoardItem): WBar[] {
+  const byP = new Map(it.procs.map((p) => [p.id, p]));
+  const has = new Set(it.wplans.map((w) => w.process_id));
+  const real: WBar[] = it.wplans.map((w) => {
+    const p = byP.get(w.process_id);
+    return { id: w.id, pid: w.process_id, pname: p?.name ?? "", worker: w.worker, s: w.plan_start, e: w.plan_end, mnet: false, done: !!p?.done_at, wp: w };
+  });
+  const mnet: WBar[] = it.procs
+    .filter((p) => p.in_out !== "外注" && !has.has(p.id) && !NO_WHO.includes(p.assignee.trim()) && (p.plan_start || p.due))
+    .map((p) => ({
+      id: "mnet:" + p.id,
+      pid: p.id,
+      pname: p.name,
+      worker: p.assignee.trim(),
+      s: (p.plan_start || p.due).slice(0, 10),
+      e: (p.due || p.plan_start).slice(0, 10),
+      mnet: true,
+      done: !!p.done_at,
+    }));
+  return [...real, ...mnet];
+}
+
+/** 作業者の棒を引っぱっている途中の様子 */
+type WDrag = { id: string; mode: "move" | "end" | "start"; x0: number; k: number; moved: boolean; cx: number; cy: number; minK: number; maxK: number };
+
 type Hit = { it: BoardItem; p: BoardProc };
 /** 同じ品目で、この工程より後ろの、まだ終わっていない予定の入った工程（出荷も入る。試作の gLater と同じ） */
 const laterProcs = (it: BoardItem, p: BoardProc) => {
@@ -117,7 +156,7 @@ const earlierProcs = (it: BoardItem, p: BoardProc) => {
 };
 
 /** 上の帯の印：前後の工程も連動する（初めはオン）・休日を数えない（初めはオン） */
-type Opt = { link: boolean; work: boolean };
+type Opt = { link: boolean; work: boolean; wbar: boolean };
 
 /**
  * 動かした棒の新しい予定から、送る中身を作る。動かした棒はそのとおりに。
@@ -184,9 +223,9 @@ const readPref = (): Opt => {
   try {
     const v = JSON.parse(localStorage.getItem(PREF_KEY) || "{}");
     // 前の版で「後ろの工程もずらす」を外していた人は、オフのまま始める
-    return { link: typeof v.link === "boolean" ? v.link : v.cascade !== false, work: v.work !== false };
+    return { link: typeof v.link === "boolean" ? v.link : v.cascade !== false, work: v.work !== false, wbar: v.wbar !== false };
   } catch {
-    return { link: true, work: true };
+    return { link: true, work: true, wbar: true };
   }
 };
 
@@ -272,6 +311,10 @@ export default function GanttView() {
     }
   }, [pick, q, span, noPlan, only, selRaw]);
   const [edit, setEdit] = useState<{ it: BoardItem; p: BoardProc } | null>(null);
+  /** 作業者の予定を入れる・直す小窓（bar が real なら直す、mnet か無ければ入れる） */
+  const [wEdit, setWEdit] = useState<{ it: BoardItem; pid: string; bar?: WBar } | null>(null);
+  const [wdrag, setWDrag] = useState<WDrag | null>(null);
+  const wdragRef = useRef<WDrag | null>(null);
   /** 開いている工程の大きい画面（開始・完了）。保存のあと読み直した中身で出すので、IDで持つ */
   const [panel, setPanel] = useState<{ item: string; pid: string } | null>(null);
   /** 品目の欄を押して開いた品目（ノウハウ・備考・案件メモを下に出す。2026-12-14 川﨑部長） */
@@ -307,7 +350,7 @@ export default function GanttView() {
   /** 前後の工程も連動する（初めはオン。遅らせる→後ろ・早める→前）／休日を数えない（稼働日でずらす） */
   // 最初の表示は「読み込み中…」だけなので、サーバーで作る画面と食い違わない
   const [opt, setOptRaw] = useState<Opt>(readPref);
-  const { link, work } = opt;
+  const { link, work, wbar } = opt;
   const setOpt = (v: Partial<Opt>) => {
     const n = { ...opt, ...v };
     setOptRaw(n);
@@ -360,12 +403,93 @@ export default function GanttView() {
   useEffect(() => {
     const onKey = (ev: KeyboardEvent) => {
       if (ev.key !== "Escape") return;
-      if (edit) setEdit(null);
+      if (wEdit) setWEdit(null);
+      else if (edit) setEdit(null);
       else setSel(new Set());
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [edit]);
+  }, [edit, wEdit]);
+
+  /** 作業者の予定を送る（入れる・直す・消す）。うまくいけば読み直す */
+  const sendW = useCallback(
+    async (body: Record<string, unknown>, done: string): Promise<boolean> => {
+      setBusy(true);
+      try {
+        const r = await fetch("/api/wplans", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+        const j = (await r.json().catch(() => ({}))) as { error?: string };
+        if (!r.ok) {
+          setMsg({ text: (j.error || `保存できませんでした（${r.status}）`) + "（何も保存されていません）", bad: true });
+          await load();
+          return false;
+        }
+        setMsg({ text: done });
+        await load();
+        return true;
+      } catch {
+        setMsg({ text: "つながりませんでした。保存されたか分からないので、画面を読み直して確かめてください。", bad: true });
+        return false;
+      } finally {
+        setBusy(false);
+      }
+    },
+    [load]
+  );
+
+  /** 作業者の棒をマウスでつかむ（作業者の予定だけ。エムネットの担当の点線は動かさない） */
+  const startWDrag = (b: WBar, ev: React.PointerEvent<HTMLElement>) => {
+    if (!b.wp || ev.pointerType !== "mouse" || ev.button !== 0 || busy) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    const edge = (ev.target as HTMLElement).dataset.edge;
+    const mode: WDrag["mode"] = edge === "start" ? "start" : edge ? "end" : "move";
+    const span = Math.max(0, diffDays(b.s, b.e));
+    const first: WDrag = { id: b.id, mode, x0: ev.clientX, k: 0, moved: false, cx: ev.clientX, cy: ev.clientY, minK: mode === "end" ? -span : -Infinity, maxK: mode === "start" ? span : Infinity };
+    wdragRef.current = first;
+    setWDrag(first);
+    const move = (e: PointerEvent) => {
+      const d = wdragRef.current;
+      if (!d) return;
+      const dx = e.clientX - d.x0;
+      const moved = d.moved || Math.abs(dx) > 4;
+      const nd = { ...d, moved, k: moved ? Math.min(Math.max(Math.round(dx / DAY_W), d.minK), d.maxK) : 0, cx: e.clientX, cy: e.clientY };
+      wdragRef.current = nd;
+      setWDrag(nd);
+    };
+    const stop = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      window.removeEventListener("keydown", key, true);
+      wdragRef.current = null;
+      setWDrag(null);
+    };
+    const up = (e: PointerEvent) => {
+      move(e);
+      const d = wdragRef.current;
+      stop();
+      if (!d || !d.moved || !d.k || !b.wp) return;
+      dragged.current = true;
+      setTimeout(() => (dragged.current = false), 0);
+      const ns = d.mode === "end" ? b.s : addDays(b.s, d.k);
+      const ne = d.mode === "start" ? b.e : addDays(b.e, d.k);
+      // 保存を待たずに行き先で見せる
+      setBoard((cur) =>
+        cur ? { ...cur, items: cur.items.map((it) => (it.wplans.some((w) => w.id === b.id) ? { ...it, wplans: it.wplans.map((w) => (w.id === b.id ? { ...w, plan_start: ns, plan_end: ne } : w)) } : it)) } : cur
+      );
+      void sendW(
+        { op: "save", id: b.id, worker: b.worker, s: ns, e: ne, base: { worker: b.wp.worker, s: b.wp.plan_start, e: b.wp.plan_end } },
+        `作業者の予定を直しました：${b.worker} ${b.pname} ${ns}〜${ne}`
+      );
+    };
+    const key = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.stopImmediatePropagation();
+      stop();
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("keydown", key, true);
+  };
 
   /**
    * 予定の変更を送る。うまくいけば、逆に送る中身を「元に戻す」（戻したときは「やり直す」）に積む。
@@ -437,6 +561,15 @@ export default function GanttView() {
     const m = new Map<string, { it: BoardItem; p: BoardProc }>();
     board?.items.forEach((it) => it.procs.forEach((p) => m.set(p.id, { it, p })));
     return m;
+  }, [board]);
+  /** 作業者の候補：基本の一覧の作業者＋エムネットの担当（社内）＋作業者の予定に出てくる名前 */
+  const whoList = useMemo(() => {
+    const seen = new Set<string>(board?.lists.workers ?? []);
+    board?.items.forEach((it) => {
+      it.procs.forEach((p) => p.in_out !== "外注" && !NO_WHO.includes(p.assignee.trim()) && seen.add(p.assignee.trim()));
+      it.wplans.forEach((w) => w.worker && seen.add(w.worker));
+    });
+    return [...seen].sort((a, b) => a.localeCompare(b, "ja"));
   }, [board]);
   // 読み直して消えた工程・終わった工程は、選んだものに数えない
   const sel = useMemo(() => new Set([...selRaw].filter((id) => byPid.get(id) && !byPid.get(id)!.p.done_at)), [selRaw, byPid]);
@@ -730,6 +863,10 @@ export default function GanttView() {
             予定なしも出す
           </label>
         )}
+        <label className="flex min-h-11 items-center gap-2 text-base" title="工程の棒の下に、だれが・いつ作業するかを細い棒で出します">
+          <input type="checkbox" checked={wbar} onChange={(e) => setOpt({ wbar: e.target.checked })} className="h-5 w-5" />
+          作業者のバー
+        </label>
         {/* 管理者の道具・件数・使い方（畳んである）も同じ段に（画面が狭ければ折り返す） */}
       {admin && (
         <>
@@ -781,6 +918,12 @@ export default function GanttView() {
             ) : (
               <p className="mt-2">予定を直せるのは管理者だけです。</p>
             )}
+            <p className="mt-2">
+              作業者のバー：工程の棒の下の細い棒が「だれが・いつ」です。点線はエムネットの担当（日程は工程と同じ）。
+              {admin
+                ? "ダブルクリックで作業者・日付を直す（点線は作業者の予定にする）、引っぱると動く（端をつかむと始めだけ・終わりだけ）。工程の画面の「👤 作業者を入れる」で足せます。工程の棒を棒ごと動かすと、その工程の作業者の棒も一緒に動きます。エムネットの取り込みでは変わりません。"
+                : "入れる・直すのは管理者だけです。"}
+            </p>
             <p className="mt-2">
               見たい品目だけを並べるときは、行の左の「選択」を押し、上の「選んだ品目だけ」を押します。選んだ品目は、期間や納品済みに関係なく出ます。「選んだ品目だけ」のときに さがす欄に入れると、下に候補が出ます（選択 で足す）。工程一覧でチェックして「ガントで見る」でも開けます。
             </p>
@@ -936,6 +1079,14 @@ export default function GanttView() {
               admin={admin}
               sel={sel}
               drag={drag}
+              wbars={wbar ? workerBars(it) : []}
+              wdrag={wdrag}
+              onWGrab={admin ? startWDrag : undefined}
+              onWOpen={(b) => {
+                if (dragged.current) return;
+                if (admin) setWEdit({ it, pid: b.pid, bar: b });
+                else setPanel({ item: it.id, pid: b.pid });
+              }}
               onGrab={startDrag}
               onPick={(p, multi) => {
                 if (dragged.current) return;
@@ -978,6 +1129,14 @@ export default function GanttView() {
         </div>
       )}
 
+      {wdrag?.moved && (
+        <div role="status" className="pointer-events-none fixed z-50 rounded border border-accent bg-white px-2 py-1 text-base font-bold shadow" style={{ left: wdrag.cx + 12, top: wdrag.cy + 14 }}>
+          作業者の{wdrag.mode === "end" ? "終わりを" : wdrag.mode === "start" ? "始めを" : ""}
+          {wdrag.k > 0 ? "+" : ""}
+          {wdrag.k}日{wdrag.k === 0 ? "（動かさない）" : ""}
+        </div>
+      )}
+
       {panelIt && panelP && (
         <ProcPanel
           it={panelIt}
@@ -1017,6 +1176,40 @@ export default function GanttView() {
                   📅 開始予定・納期を直す
                 </button>
               )}
+              <div className="flex w-full flex-wrap items-center gap-2">
+                <span>👤 作業者の予定：</span>
+                {(() => {
+                  const bs = workerBars(panelIt).filter((b) => b.pid === panelP.id);
+                  if (!bs.length) return <span className="text-ink-sub">（なし）</span>;
+                  return bs.map((b) => (
+                    <button
+                      key={b.id}
+                      type="button"
+                      disabled={!admin}
+                      onClick={() => {
+                        setPanel(null);
+                        setWEdit({ it: panelIt, pid: b.pid, bar: b });
+                      }}
+                      className={`min-h-11 rounded-lg border px-2 text-base ${b.mnet ? "border-dashed border-ink-sub bg-white" : "border-accent bg-[#EAF1FB]"} disabled:cursor-default`}
+                    >
+                      <b>{b.worker}</b> {b.s.slice(5)}〜{b.e.slice(5)}
+                      {b.mnet ? "（エムネットの担当）" : ""}
+                    </button>
+                  ));
+                })()}
+                {admin && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPanel(null);
+                      setWEdit({ it: panelIt, pid: panelP.id });
+                    }}
+                    className="min-h-11 rounded-lg border border-accent bg-white px-3 text-base font-bold text-accent"
+                  >
+                    👤 作業者を入れる
+                  </button>
+                )}
+              </div>
             </div>
           }
         />
@@ -1102,6 +1295,21 @@ export default function GanttView() {
         </div>
       )}
 
+      {wEdit && (
+        <WorkerBox
+          key={(wEdit.bar?.id ?? "new") + wEdit.pid}
+          it={wEdit.it}
+          pid={wEdit.pid}
+          bar={wEdit.bar}
+          who={whoList}
+          busy={busy}
+          onClose={() => setWEdit(null)}
+          onSend={async (body, done) => {
+            if (await sendW(body, done)) setWEdit(null);
+          }}
+        />
+      )}
+
       {edit && (
         <EditBox
           it={edit.it}
@@ -1137,6 +1345,10 @@ function GRow({
   admin,
   sel,
   drag,
+  wbars,
+  wdrag,
+  onWGrab,
+  onWOpen,
   onGrab,
   onPick,
   onOpen,
@@ -1161,6 +1373,13 @@ function GRow({
   admin: boolean;
   sel: Set<string>;
   drag: Drag | null;
+  /** 作業者の棒（「作業者のバー」を外しているときは空） */
+  wbars: WBar[];
+  wdrag: WDrag | null;
+  /** 作業者の棒をつかむ（管理者だけ） */
+  onWGrab?: (b: WBar, ev: React.PointerEvent<HTMLElement>) => void;
+  /** 作業者の棒をダブルクリック */
+  onWOpen: (b: WBar) => void;
   onGrab: (p: BoardProc, ev: React.PointerEvent<HTMLElement>) => void;
   onPick: (p: BoardProc, multi: boolean) => void;
   /** ダブルクリック＝工程の大きい画面（開始・完了） */
@@ -1188,9 +1407,23 @@ function GRow({
       ends[k] = e < s ? s : e;
       lane.set(p.id, k);
     });
+  // 作業者の棒（工程の段の下に、半分の高さの段で。重ならないものは同じ段）
+  const wl = new Map<string, number>();
+  const wends: string[] = [];
+  const wshow = wbars.filter((b) => b.e >= first && b.s <= last);
+  wshow
+    .slice()
+    .sort((x, y) => x.s.localeCompare(y.s) || x.worker.localeCompare(y.worker, "ja"))
+    .forEach((b) => {
+      let k = wends.findIndex((end) => end < b.s);
+      if (k < 0) k = wends.length;
+      wends[k] = b.e < b.s ? b.s : b.e;
+      wl.set(b.id, k);
+    });
   // 上に緑の線（初工程の始まり〜最終工程の終わり。2026-12-14 川﨑部長）を引くので、棒は4px下げる
   const TOP = 8;
-  const h = Math.max(1, ends.length) * 40 + TOP + 4;
+  const pH = Math.max(1, ends.length) * 40;
+  const h = pH + TOP + 4 + wends.length * W_LANE;
   // 緑の線＝受注日〜最終納期（2026-12-14 同日に「初工程〜最終工程」から変更。工程と合っていなくてよい）
   const [spanS, spanE] = itemSpan(it);
   const la = spanS ? Math.max(diffDays(first, spanS), 0) : 0;
@@ -1301,7 +1534,7 @@ function GRow({
               onDoubleClick={() => onOpen(p)}
               title={`${p.name}\n開始予定 ${p.plan_start || "－"}\n納期 ${p.due || "－"}${p.done_at ? `\n完了 ${p.done_at}` : ""}`}
               className={`absolute flex items-center overflow-hidden rounded border px-1 text-left text-sm whitespace-nowrap ${cls} ${on ? "outline outline-4 outline-accent" : ""} ${dragging ? "z-10 opacity-80 shadow-lg" : ""} ${admin ? "cursor-grab select-none" : "cursor-pointer"}`}
-              style={{ top: TOP + k * 40, left, width: Math.max(w, DAY_W), height: 36 }}
+              style={{ top: TOP + k * 40, left, width: Math.max(w, DAY_W), height: BAR_H }}
             >
               {on && <span className="mr-1 font-bold text-accent">✓選</span>}
               {st && <span className="mr-1">{st}</span>}
@@ -1309,6 +1542,38 @@ function GRow({
               {p.name}
               {admin && <span data-edge="start" aria-hidden className="absolute top-0 bottom-0 left-0 w-2 cursor-ew-resize" />}
               {admin && <span data-edge="1" aria-hidden className="absolute top-0 right-0 bottom-0 w-2 cursor-ew-resize" />}
+            </button>
+          );
+        })}
+        {wshow.map((b) => {
+          const k = wl.get(b.id) ?? 0;
+          const a = Math.max(diffDays(first, b.s), -1);
+          const z = Math.min(diffDays(first, b.e), days.length);
+          let left = Math.max(a, 0) * DAY_W;
+          let w = (Math.min(z, days.length - 1) - Math.max(a, 0) + 1) * DAY_W;
+          const dragging = !!wdrag?.moved && wdrag.id === b.id;
+          if (dragging && wdrag.mode === "move") left += wdrag.k * DAY_W;
+          if (dragging && wdrag.mode === "end") w += wdrag.k * DAY_W;
+          if (dragging && wdrag.mode === "start") {
+            left += wdrag.k * DAY_W;
+            w -= wdrag.k * DAY_W;
+          }
+          const can = !!onWGrab && !b.mnet;
+          const cls = b.mnet ? "border-dashed border-ink-sub bg-white text-ink-sub" : b.done ? "border-ok bg-[#E6F2EC] text-ink" : "border-accent bg-[#EAF1FB] text-ink";
+          return (
+            <button
+              key={b.id}
+              type="button"
+              onPointerDown={can ? (ev) => onWGrab!(b, ev) : undefined}
+              onDoubleClick={() => onWOpen(b)}
+              title={`👤 ${b.worker}（${b.pname}）\n${b.s}〜${b.e}${b.mnet ? "\nエムネットの担当（日程は工程と同じ）。ダブルクリックで作業者の予定にできます（管理者）" : ""}`}
+              className={`absolute flex items-center overflow-hidden rounded border px-1 text-left text-xs leading-none whitespace-nowrap ${cls} ${dragging ? "z-10 opacity-80 shadow-lg" : ""} ${can ? "cursor-grab select-none" : "cursor-pointer"}`}
+              style={{ top: TOP + pH + k * W_LANE, left, width: Math.max(w, DAY_W), height: BAR_H / 2 }}
+            >
+              <b className="mr-1">{b.worker}</b>
+              {b.pname}
+              {can && <span data-edge="start" aria-hidden className="absolute top-0 bottom-0 left-0 w-2 cursor-ew-resize" />}
+              {can && <span data-edge="1" aria-hidden className="absolute top-0 right-0 bottom-0 w-2 cursor-ew-resize" />}
             </button>
           );
         })}
@@ -1361,6 +1626,103 @@ function ItemInfo({ it, w, onMemo }: { it: BoardItem; w: number; onMemo: () => v
         <br />
         書く・直す
       </button>
+    </div>
+  );
+}
+
+/**
+ * 作業者の予定を入れる・直す小窓（管理者だけ。2026-12-15）。
+ * bar が作業者の予定なら直す・消す。エムネットの担当（点線）か無しなら、新しく入れる（初めは工程の期間・エムネットの担当）。
+ */
+function WorkerBox({
+  it,
+  pid,
+  bar,
+  who,
+  busy,
+  onClose,
+  onSend,
+}: {
+  it: BoardItem;
+  pid: string;
+  bar?: WBar;
+  who: string[];
+  busy: boolean;
+  onClose: () => void;
+  onSend: (body: Record<string, unknown>, done: string) => void;
+}) {
+  const p0 = it.procs.find((x) => x.id === pid);
+  const real = bar && !bar.mnet && bar.wp ? bar.wp : null;
+  const day = (v: string) => (v || "").slice(0, 10);
+  const [proc, setProc] = useState(pid);
+  const [worker, setWorker] = useState(bar?.worker ?? (p0 && !NO_WHO.includes(p0.assignee.trim()) && p0.in_out !== "外注" ? p0.assignee.trim() : ""));
+  const [s, setS] = useState(bar?.s ?? (day(p0?.plan_start || p0?.due || "") || todayJst()));
+  const [e, setE] = useState(bar?.e ?? (day(p0?.due || p0?.plan_start || "") || todayJst()));
+  const INPUT = "min-h-11 rounded border border-ink-sub bg-white px-2 text-base";
+  const pname = it.procs.find((x) => x.id === proc)?.name ?? "";
+  const save = () => {
+    const ns = s.trim().replace(/-/g, "/");
+    const ne = e.trim().replace(/-/g, "/");
+    if (real) onSend({ op: "save", id: real.id, process_id: proc, worker: worker.trim(), s: ns, e: ne, base: { worker: real.worker, s: real.plan_start, e: real.plan_end } }, `作業者の予定を直しました：${worker.trim()} ${pname} ${ns}〜${ne}`);
+    else onSend({ op: "add", process_id: proc, worker: worker.trim(), s: ns, e: ne }, `作業者の予定を入れました：${worker.trim()} ${pname} ${ns}〜${ne}`);
+  };
+  return (
+    <div role="dialog" aria-label="作業者の予定" className="fixed inset-x-4 bottom-20 z-40 mx-auto max-w-2xl rounded-lg border-2 border-accent bg-white p-4 shadow-lg">
+      <p className="text-base">
+        👤 <b>作業者の予定を{real ? "直す" : "入れる"}</b>　{it.mgmt_no} {it.drawing_no}
+      </p>
+      {bar?.mnet && <p className="mt-1 text-sm text-ink-sub">いまはエムネットの担当を出しています。保存すると作業者の予定になり、エムネットの取り込みでは変わらなくなります。</p>}
+      <div className="mt-2 flex flex-wrap items-end gap-4">
+        <label className="flex flex-col gap-2 text-sm">
+          工程
+          <select value={proc} onChange={(ev) => setProc(ev.target.value)} className={INPUT}>
+            {it.procs.map((x) => (
+              <option key={x.id} value={x.id}>
+                {x.name}
+                {x.done_at ? "（済）" : ""}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label className="flex flex-col gap-2 text-sm">
+          作業者
+          <input value={worker} onChange={(ev) => setWorker(ev.target.value)} list="dl-wbar-who" className={`${INPUT} w-40`} />
+          <datalist id="dl-wbar-who">
+            {who.map((w) => (
+              <option key={w} value={w} />
+            ))}
+          </datalist>
+        </label>
+        <label className="flex flex-col gap-2 text-sm">
+          始め
+          <input value={s} onChange={(ev) => setS(ev.target.value)} placeholder="2026/12/16" className={`${INPUT} w-36`} />
+        </label>
+        <label className="flex flex-col gap-2 text-sm">
+          終わり
+          <input value={e} onChange={(ev) => setE(ev.target.value)} placeholder="2026/12/17" className={`${INPUT} w-36`} />
+        </label>
+      </div>
+      <div className="mt-4 flex flex-wrap gap-2">
+        <button type="button" disabled={busy || !worker.trim()} onClick={save} className="min-h-11 rounded-lg bg-accent px-8 text-base font-bold text-white disabled:opacity-50">
+          保存
+        </button>
+        {real && (
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              if (confirm(`${real.worker}（${pname}）${real.plan_start}〜${real.plan_end} の作業者の予定を消します。よろしいですか？`))
+                onSend({ op: "cancel", id: real.id }, `作業者の予定を消しました：${real.worker} ${pname}`);
+            }}
+            className="min-h-11 rounded-lg border border-danger bg-white px-4 text-base font-bold text-danger disabled:opacity-50"
+          >
+            消す
+          </button>
+        )}
+        <button type="button" onClick={onClose} className="min-h-11 rounded-lg border border-accent bg-white px-4 text-base font-bold text-accent">
+          やめる
+        </button>
+      </div>
     </div>
   );
 }
