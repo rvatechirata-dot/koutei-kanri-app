@@ -19,6 +19,7 @@ import type { Board, BoardItem, BoardProc } from "@/lib/kotei/board";
 import type { Act } from "@/lib/kotei/acts";
 import { isItemDone, stockRole } from "@/lib/kotei/rules";
 import { todayJst } from "@/lib/kotei/time";
+import { matchSearch, parseSearch } from "@/lib/kotei/search";
 import ScrollWrap from "@/components/ScrollWrap";
 import ProcPanel, { type Send } from "./ProcPanel";
 import MemoBox, { MemoMarks } from "./MemoBox";
@@ -241,8 +242,8 @@ export default function BoardView() {
   const today = todayJst();
   const base = useMemo(() => {
     if (!board) return [];
-    // 言葉はスペース（全角も）で区切ると、全部を含むものだけ
-    const words = f.q.trim().toLowerCase().split(/[\s　]+/).filter(Boolean);
+    // 言葉はスペース（全角も）で区切ると全部を含むもの、「;」で区切るとどれかを含むもの（src/lib/kotei/search.ts）
+    const groups = parseSearch(f.q);
     const dr = dueRange(f, today);
     return board.items.filter((it) => {
       if (!f.hidden && (it.hidden === "1" || it.case_hidden === "1")) return false;
@@ -255,10 +256,7 @@ export default function BoardView() {
         if (dr[0] && d < dr[0]) return false;
         if (dr[1] && d > dr[1]) return false;
       }
-      if (words.length) {
-        const hay = [it.mgmt_no, it.drawing_no, it.name, it.customer, it.barcode, it.customer_po].join(" ").toLowerCase();
-        if (!words.every((w) => hay.includes(w))) return false;
-      }
+      if (groups.length && !matchSearch(groups, [it.mgmt_no, it.drawing_no, it.name, it.customer, it.barcode, it.customer_po].join(" "))) return false;
       return true;
     });
   }, [board, f, today]);
@@ -492,12 +490,12 @@ export default function BoardView() {
       {/* 絞り込み */}
       <div className="mt-4 flex flex-wrap items-end gap-4 rounded-lg bg-card p-4">
         <label className="flex flex-col gap-2 text-sm">
-          さがす（管理番号・図面番号・品名・顧客・バーコード。スペースで区切ると全部を含むもの）
+          さがす（管理番号・図面番号・品名・顧客・バーコード。スペースで区切ると全部を含むもの、「;」で区切るとどれかを含むもの）
           <input
             value={f.q}
             onChange={(e) => setF({ ...f, q: e.target.value })}
             className="min-h-11 w-72 max-w-full rounded border border-ink-sub bg-white px-2 text-base"
-            placeholder="例：島津 ハウジング"
+            placeholder="例：263-16579-03;263-44755"
           />
         </label>
         <label className="flex flex-col gap-2 text-sm">

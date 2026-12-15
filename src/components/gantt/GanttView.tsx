@@ -29,6 +29,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Board, BoardItem, BoardProc } from "@/lib/kotei/board";
 import { todayJst } from "@/lib/kotei/time";
+import { matchSearch, parseSearch } from "@/lib/kotei/search";
 import { isItemDone } from "@/lib/kotei/rules";
 import ProcPanel, { type Send } from "@/components/board/ProcPanel";
 import MemoBox, { MemoMarks } from "@/components/board/MemoBox";
@@ -567,7 +568,8 @@ export default function GanttView() {
    */
   const rows = useMemo((): { it: BoardItem; cand: boolean }[] => {
     if (!board) return [];
-    const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    // スペースで区切ると重ねて絞る、「;」で区切るとどれかに当たるもの（src/lib/kotei/search.ts）
+    const groups = parseSearch(q);
     const end = days[days.length - 1];
     // 並び順は工程一覧と同じ：最終納期の近い順（納期なしは下）→ 同じ日は管理番号の順（2026-12-15 川﨑部長）
     const byDue = (a: BoardItem, b: BoardItem) => {
@@ -577,14 +579,11 @@ export default function GanttView() {
     };
     const live = board.items
       .filter((it) => it.hidden !== "1" && it.case_hidden !== "1" && !isItemDone(it.kubun, it.procs))
-      .filter((it) => {
-        const text = [it.mgmt_no, it.drawing_no, it.name, it.customer].join(" ").toLowerCase();
-        return words.every((w) => text.includes(w));
-      });
+      .filter((it) => matchSearch(groups, [it.mgmt_no, it.drawing_no, it.name, it.customer].join(" ")));
     if (only) {
       const byId = new Map(board.items.map((it) => [it.id, it]));
       const picked = pick.map((id) => byId.get(id)).filter((it): it is BoardItem => !!it).sort(byDue);
-      const cands = words.length ? live.filter((it) => !pickSet.has(it.id)).sort(byDue).slice(0, CAND_MAX) : [];
+      const cands = groups.length ? live.filter((it) => !pickSet.has(it.id)).sort(byDue).slice(0, CAND_MAX) : [];
       return [...picked.map((it) => ({ it, cand: false })), ...cands.map((it) => ({ it, cand: true }))];
     }
     return live
@@ -720,8 +719,8 @@ export default function GanttView() {
           <input
             value={q}
             onChange={(e) => setQ(e.target.value)}
-            placeholder="管理番号・図面・品名・顧客"
-            title="管理番号・図面番号・品名・顧客。スペースで区切ると重ねて絞る"
+            placeholder="管理番号・図面・品名・顧客（;で複数）"
+            title="管理番号・図面番号・品名・顧客。スペースで区切ると重ねて絞る。「;」で区切るとどれかに当たるものを全部（例 263-16579-03;263-44755）"
             className="min-h-11 w-64 max-w-full rounded border border-ink-sub bg-white px-2 text-base"
           />
         </label>
