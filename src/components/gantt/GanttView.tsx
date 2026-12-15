@@ -336,6 +336,8 @@ export default function GanttView() {
    * 縦も横もこの1つの枠で動かすようにし、枠の高さは画面の下の端までにする。日付の見出しと品目の欄は動かしても残す。
    */
   const boxRef = useRef<HTMLDivElement | null>(null);
+  /** 前に棒を押したとき（ダブルクリックを自分で数える。prev＝押す前の選んだ棒） */
+  const lastClick = useRef<{ pid: string; t: number; prev: Set<string> } | null>(null);
   /** 選んだ棒をまとめて動かす帯（画面の下に固定）。枠の高さから、この帯の高さだけ引く */
   const barRef = useRef<HTMLDivElement | null>(null);
   const [boxH, setBoxH] = useState(600);
@@ -469,10 +471,10 @@ export default function GanttView() {
   /** 放したら保存する（カレンダーの日数で動かす） */
   const dropDrag = useCallback(
     async (d: Drag) => {
-      if (!d.moved) return;
+      // 動いた日数が0（ダブルクリックの手ぶれなど）は、押したのと同じに扱う（クリックを止めない）。2026-12-15
+      if (!d.moved || !d.k) return;
       dragged.current = true;
       setTimeout(() => (dragged.current = false), 0);
-      if (!d.k) return;
       const list = d.ids.map((id) => byPid.get(id)).filter((x): x is Hit => !!x);
       // 引っぱった棒はカレンダーの日数で動かす。一緒に動く前後の工程は、納期の動きを（休日を数えないなら稼働日に直して）ずらす
       const { changes, word } = planMany(
@@ -934,6 +936,17 @@ export default function GanttView() {
               onGrab={startDrag}
               onPick={(p, multi) => {
                 if (dragged.current) return;
+                // ダブルクリックは自分で数える（2026-12-15 川﨑部長「短い棒はダブルクリックしても選ぶ・外すをくり返すだけで工程の画面に進めない」）：
+                // 1回目で棒の中身（✓選）が変わると、ブラウザがダブルクリックと数えないことがあるため。同じ棒を0.45秒以内に2回押したら工程の画面。
+                const now = Date.now();
+                const lc = lastClick.current;
+                if (lc && lc.pid === p.id && now - lc.t < 450) {
+                  lastClick.current = null;
+                  setSel(lc.prev);
+                  setPanel({ item: it.id, pid: p.id });
+                  return;
+                }
+                lastClick.current = { pid: p.id, t: now, prev: sel };
                 if (admin && (multi || selMode)) {
                   if (p.done_at) return setMsg({ text: `${p.name}は完了しているので、まとめて動かす方には入れません。`, bad: true });
                   return toggle(p.id);
@@ -944,7 +957,7 @@ export default function GanttView() {
               }}
               onOpen={(p) => {
                 if (dragged.current) return;
-                setSel(new Set());
+                lastClick.current = null;
                 setPanel({ item: it.id, pid: p.id });
               }}
             />
