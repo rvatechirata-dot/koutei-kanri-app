@@ -30,6 +30,12 @@
  *   作業者の予定はエムネットのCSV取り込みでは変わらない。工程の棒を棒ごと動かすと、その工程の作業者の棒も同じ日数ずれる（サーバーの plan.ts）。
  *   管理者：作業者の棒を引っぱる（右の端＝終わりだけ・左の端＝始めだけ）・ダブルクリックで作業者・工程・日付を直す／消す。
  *   上の帯の「作業者のバー」で出す・出さないを切り替える（そのパソコンに覚えておく）。
+ * 人の重なり（2026-12-15 川﨑部長「人の重なりが見えにくい」→ 案A＋B＋C）：
+ *   A 人の負荷の帯：日付の見出しの下に作業者1人1行。日ごとに「その人が持っている品目の数」（1＝薄い青・2以上＝赤＋数）。縦に動かしても残る。
+ *     数えるのは終わっていない工程の作業者の棒（作業者の予定＋エムネットの担当の点線）。さがす欄に関係なく全部の品目（納品済み・隠した品目は除く）。
+ *     同じ品目の工程が同じ日に続く（L-1 と L-2 を同じ人が同じ日）のは1件に数える。
+ *   B 重なりの印：同じ人が同じ日に別の品目も持っている作業者の棒は、赤枠＋「重」。マウスを乗せると相手の品目・工程。
+ *   C 1人を目立たせる：負荷の帯の名前・赤いマス・作業者の棒を押すと、その人（マスならその日）の棒だけ濃く、ほかは薄く。もう一度押すか Esc でやめる。
  * （2026-11-11 夕方まであった「前の工程もずらす」「後ろの工程もずらす」の2つは、向きで決める上の1つにまとめた）
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -156,7 +162,7 @@ const earlierProcs = (it: BoardItem, p: BoardProc) => {
 };
 
 /** 上の帯の印：前後の工程も連動する（初めはオン）・休日を数えない（初めはオン） */
-type Opt = { link: boolean; work: boolean; wbar: boolean };
+type Opt = { link: boolean; work: boolean; wbar: boolean; load: boolean };
 
 /**
  * 動かした棒の新しい予定から、送る中身を作る。動かした棒はそのとおりに。
@@ -223,9 +229,9 @@ const readPref = (): Opt => {
   try {
     const v = JSON.parse(localStorage.getItem(PREF_KEY) || "{}");
     // 前の版で「後ろの工程もずらす」を外していた人は、オフのまま始める
-    return { link: typeof v.link === "boolean" ? v.link : v.cascade !== false, work: v.work !== false, wbar: v.wbar !== false };
+    return { link: typeof v.link === "boolean" ? v.link : v.cascade !== false, work: v.work !== false, wbar: v.wbar !== false, load: v.load !== false };
   } catch {
-    return { link: true, work: true, wbar: true };
+    return { link: true, work: true, wbar: true, load: true };
   }
 };
 
@@ -350,7 +356,9 @@ export default function GanttView() {
   /** 前後の工程も連動する（初めはオン。遅らせる→後ろ・早める→前）／休日を数えない（稼働日でずらす） */
   // 最初の表示は「読み込み中…」だけなので、サーバーで作る画面と食い違わない
   const [opt, setOptRaw] = useState<Opt>(readPref);
-  const { link, work, wbar } = opt;
+  const { link, work, wbar, load: showLoad } = opt;
+  /** 目立たせている人（day があればその日の棒だけ）。案C */
+  const [focus, setFocus] = useState<{ worker: string; day?: string } | null>(null);
   const setOpt = (v: Partial<Opt>) => {
     const n = { ...opt, ...v };
     setOptRaw(n);
@@ -405,11 +413,12 @@ export default function GanttView() {
       if (ev.key !== "Escape") return;
       if (wEdit) setWEdit(null);
       else if (edit) setEdit(null);
+      else if (focus) setFocus(null);
       else setSel(new Set());
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [edit, wEdit]);
+  }, [edit, wEdit, focus]);
 
   /** 作業者の予定を送る（入れる・直す・消す）。うまくいけば読み直す */
   const sendW = useCallback(
@@ -571,6 +580,51 @@ export default function GanttView() {
     });
     return [...seen].sort((a, b) => a.localeCompare(b, "ja"));
   }, [board]);
+  /** 数える作業者の棒：全部の品目（納品済み・隠したものは除く）の、終わっていない工程の作業者の棒 */
+  const liveW = useMemo(() => {
+    const out: { b: WBar; it: BoardItem }[] = [];
+    board?.items
+      .filter((it) => it.hidden !== "1" && it.case_hidden !== "1" && !isItemDone(it.kubun, it.procs))
+      .forEach((it) => workerBars(it).forEach((b) => !b.done && /^\d{4}\/\d{2}\/\d{2}$/.test(b.s) && /^\d{4}\/\d{2}\/\d{2}$/.test(b.e) && out.push({ b, it })));
+    return out;
+  }, [board]);
+  /** 重なりの相手（案B）：作業者の棒ID → 同じ人・同じ日にかかる別の品目の棒（「管理番号 工程」） */
+  const conflicts = useMemo(() => {
+    const m = new Map<string, string[]>();
+    const byW = new Map<string, { b: WBar; it: BoardItem }[]>();
+    liveW.forEach((x) => byW.set(x.b.worker, [...(byW.get(x.b.worker) ?? []), x]));
+    byW.forEach((xs) => {
+      xs.sort((a, b) => a.b.s.localeCompare(b.b.s));
+      xs.forEach((x, i) => {
+        for (let j = i + 1; j < xs.length && xs[j].b.s <= x.b.e; j++) {
+          const y = xs[j];
+          if (y.it.id === x.it.id) continue;
+          m.set(x.b.id, [...(m.get(x.b.id) ?? []), `${y.it.mgmt_no} ${y.b.pname}`]);
+          m.set(y.b.id, [...(m.get(y.b.id) ?? []), `${x.it.mgmt_no} ${x.b.pname}`]);
+        }
+      });
+    });
+    return m;
+  }, [liveW]);
+  /** 人の負荷（案A）：作業者 → 見えている日ごとの { 品目ID → その日の棒 } */
+  const loadRows = useMemo(() => {
+    const first = days[0];
+    const last = days[days.length - 1];
+    const m = new Map<string, Map<string, Map<string, { b: WBar; it: BoardItem }[]>>>();
+    liveW.forEach((x) => {
+      if (x.b.e < first || x.b.s > last) return;
+      const wm = m.get(x.b.worker) ?? new Map();
+      m.set(x.b.worker, wm);
+      days.forEach((d) => {
+        if (d < x.b.s || d > x.b.e) return;
+        const dm = wm.get(d) ?? new Map();
+        wm.set(d, dm);
+        dm.set(x.it.id, [...(dm.get(x.it.id) ?? []), x]);
+      });
+    });
+    return [...m.entries()].sort((a, b) => a[0].localeCompare(b[0], "ja"));
+  }, [liveW, days]);
+
   // 読み直して消えた工程・終わった工程は、選んだものに数えない
   const sel = useMemo(() => new Set([...selRaw].filter((id) => byPid.get(id) && !byPid.get(id)!.p.done_at)), [selRaw, byPid]);
 
@@ -867,6 +921,10 @@ export default function GanttView() {
           <input type="checkbox" checked={wbar} onChange={(e) => setOpt({ wbar: e.target.checked })} className="h-5 w-5" />
           作業者のバー
         </label>
+        <label className="flex min-h-11 items-center gap-2 text-base" title="日付の下に、作業者ごとに日ごとの仕事の数（2件以上は赤）を出します">
+          <input type="checkbox" checked={showLoad} onChange={(e) => setOpt({ load: e.target.checked })} className="h-5 w-5" />
+          人の負荷
+        </label>
         {/* 管理者の道具・件数・使い方（畳んである）も同じ段に（画面が狭ければ折り返す） */}
       {admin && (
         <>
@@ -925,11 +983,42 @@ export default function GanttView() {
                 : "入れる・直すのは管理者だけです。"}
             </p>
             <p className="mt-2">
+              人の負荷：日付の下の行は、作業者ごとの日ごとの仕事の数です（全部の品目・終わっていない工程。同じ品目は1件）。2件以上は赤。名前や赤いマス、作業者の棒を押すと、その人の棒だけ目立ちます。赤枠に「重」の作業者の棒は、同じ日に別の品目も持っています（マウスを乗せると相手が出ます）。
+            </p>
+            <p className="mt-2">
               見たい品目だけを並べるときは、行の左の「選択」を押し、上の「選んだ品目だけ」を押します。選んだ品目は、期間や納品済みに関係なく出ます。「選んだ品目だけ」のときに さがす欄に入れると、下に候補が出ます（選択 で足す）。工程一覧でチェックして「ガントで見る」でも開けます。
             </p>
           </div>
         </details>
       </div>
+      {focus && (
+        <div role="status" className="mt-1 flex flex-wrap items-center gap-2 rounded-lg border-2 border-accent bg-white px-2 py-1 text-base">
+          <b>
+            👤 {focus.worker}
+            {focus.day ? ` ${Number(focus.day.slice(5, 7))}/${Number(focus.day.slice(8))}` : ""}
+          </b>
+          {(() => {
+            const xs = liveW.filter((x) => x.b.worker === focus.worker && (!focus.day || (x.b.s <= focus.day && x.b.e >= focus.day)));
+            const shown = new Set(rows.map((r) => r.it.id));
+            const items = [...new Set(xs.map((x) => x.it.id))];
+            const out = items.filter((id) => !shown.has(id));
+            const list = xs
+              .filter(() => !!focus.day)
+              .map((x) => `${x.it.mgmt_no} ${x.b.pname}`)
+              .slice(0, 8);
+            return (
+              <span>
+                {focus.day ? `この日の仕事 ${items.length}件` : `終わっていない仕事 ${items.length}件`}
+                {list.length > 0 && `：${list.join("・")}${xs.length > 8 ? " ほか" : ""}`}
+                {out.length > 0 && <span className="ml-1 text-danger">（うち{out.length}件は今の画面に出ていない品目。さがす欄を空にすると出ます）</span>}
+              </span>
+            );
+          })()}
+          <button type="button" onClick={() => setFocus(null)} className={`${SUB} ml-auto`}>
+            目立たせるのをやめる（Esc）
+          </button>
+        </div>
+      )}
       {/* 自由に選んだ品目（2026-12-01）。行の「＋入れる」で足し、札の ✕ で外す */}
       {pick.length > 0 && (
         <div className="mt-1 rounded-lg border-2 border-accent bg-white px-2 py-1" role="region" aria-label="選んだ品目">
@@ -1027,8 +1116,9 @@ export default function GanttView() {
       )}
       <div ref={boxRef} className="mt-1 overflow-auto overscroll-contain rounded border border-line" style={{ height: boxH }}>
         <div style={{ width }}>
-          {/* 日付の見出し（縦に動かしても上に残す） */}
-          <div className="sticky top-0 z-30 flex border-b border-line bg-white">
+          {/* 日付の見出しと人の負荷の帯（縦に動かしても上に残す） */}
+          <div className="sticky top-0 z-30 bg-white">
+          <div className="flex border-b border-line bg-white">
             <div className="sticky left-0 z-10 shrink-0 border-r border-line bg-white px-2 py-1 text-sm font-bold" style={{ width: LEFT_W }}>
               品目
             </div>
@@ -1043,6 +1133,48 @@ export default function GanttView() {
                 {Number(d.slice(8))}
               </div>
             ))}
+          </div>
+          {showLoad && wbar && loadRows.length > 0 && (
+            <div className="border-b-2 border-ink-sub" role="table" aria-label="人の負荷（日ごとの仕事の数）">
+              {loadRows.map(([who, dm]) => {
+                const on = focus?.worker === who;
+                return (
+                  <div key={who} className="flex" role="row">
+                    <button
+                      type="button"
+                      onClick={() => setFocus(on && !focus?.day ? null : { worker: who })}
+                      aria-pressed={on}
+                      title={`${who}の棒だけ目立たせる（もう一度押すとやめる）`}
+                      className={`sticky left-0 z-10 flex shrink-0 items-center border-r border-b border-line px-2 text-left text-xs leading-none ${on ? "bg-accent font-bold text-white" : "bg-white hover:bg-[#EAF1FB]"}`}
+                      style={{ width: LEFT_W, height: W_LANE }}
+                    >
+                      👤 {who}
+                    </button>
+                    {days.map((d) => {
+                      const n = dm.get(d)?.size ?? 0;
+                      const hit = on && focus?.day === d;
+                      // 土日・休日は赤にしない（エムネットの予定が休みをまたいでいるだけのことが多い）。数だけ灰色で出す
+                      const cls = isOff(d) ? "bg-card text-ink-sub" : n >= 2 ? "bg-danger font-bold text-white" : n === 1 ? "bg-[#EAF1FB] text-ink" : "";
+                      return (
+                        <button
+                          key={d}
+                          type="button"
+                          role="cell"
+                          disabled={!n}
+                          onClick={() => setFocus(hit ? null : { worker: who, day: d })}
+                          title={n ? `${who} ${d}：${n}件（押すとこの日の棒を目立たせる）` : ""}
+                          className={`shrink-0 border-r border-b border-line text-center text-xs leading-none ${cls} ${hit ? "outline outline-2 -outline-offset-2 outline-accent" : ""} disabled:cursor-default`}
+                          style={{ width: DAY_W, height: W_LANE }}
+                        >
+                          {n || ""}
+                        </button>
+                      );
+                    })}
+                  </div>
+                );
+              })}
+            </div>
+          )}
           </div>
           {rows.length === 0 && <p className="p-4 text-base text-ink-sub">{only ? "選んだ品目がありません。" : "この期間に予定のある品目がありません。"}</p>}
           {rows.map(({ it, cand }, i) => (
@@ -1081,6 +1213,12 @@ export default function GanttView() {
               drag={drag}
               wbars={wbar ? workerBars(it) : []}
               wdrag={wdrag}
+              conflicts={conflicts}
+              focus={focus}
+              onWClick={(b) => {
+                if (dragged.current) return;
+                setFocus(focus?.worker === b.worker && !focus.day ? null : { worker: b.worker });
+              }}
               onWGrab={admin ? startWDrag : undefined}
               onWOpen={(b) => {
                 if (dragged.current) return;
@@ -1347,6 +1485,9 @@ function GRow({
   drag,
   wbars,
   wdrag,
+  conflicts,
+  focus,
+  onWClick,
   onWGrab,
   onWOpen,
   onGrab,
@@ -1376,6 +1517,12 @@ function GRow({
   /** 作業者の棒（「作業者のバー」を外しているときは空） */
   wbars: WBar[];
   wdrag: WDrag | null;
+  /** 重なりの相手（作業者の棒ID → 相手） */
+  conflicts: Map<string, string[]>;
+  /** 目立たせている人 */
+  focus: { worker: string; day?: string } | null;
+  /** 作業者の棒を1回押す＝その人を目立たせる */
+  onWClick: (b: WBar) => void;
   /** 作業者の棒をつかむ（管理者だけ） */
   onWGrab?: (b: WBar, ev: React.PointerEvent<HTMLElement>) => void;
   /** 作業者の棒をダブルクリック */
@@ -1559,17 +1706,28 @@ function GRow({
             w -= wdrag.k * DAY_W;
           }
           const can = !!onWGrab && !b.mnet;
-          const cls = b.mnet ? "border-dashed border-ink-sub bg-white text-ink-sub" : b.done ? "border-ok bg-[#E6F2EC] text-ink" : "border-accent bg-[#EAF1FB] text-ink";
+          const cf = b.done ? [] : (conflicts.get(b.id) ?? []);
+          const lit = !!focus && focus.worker === b.worker && (!focus.day || (b.s <= focus.day && b.e >= focus.day));
+          const dim = !!focus && !lit;
+          const cls = lit
+            ? "border-accent bg-accent text-white"
+            : b.mnet
+              ? "border-dashed border-ink-sub bg-white text-ink-sub"
+              : b.done
+                ? "border-ok bg-[#E6F2EC] text-ink"
+                : "border-accent bg-[#EAF1FB] text-ink";
           return (
             <button
               key={b.id}
               type="button"
               onPointerDown={can ? (ev) => onWGrab!(b, ev) : undefined}
+              onClick={() => onWClick(b)}
               onDoubleClick={() => onWOpen(b)}
-              title={`👤 ${b.worker}（${b.pname}）\n${b.s}〜${b.e}${b.mnet ? "\nエムネットの担当（日程は工程と同じ）。ダブルクリックで作業者の予定にできます（管理者）" : ""}`}
-              className={`absolute flex items-center overflow-hidden rounded border px-1 text-left text-xs leading-none whitespace-nowrap ${cls} ${dragging ? "z-10 opacity-80 shadow-lg" : ""} ${can ? "cursor-grab select-none" : "cursor-pointer"}`}
+              title={`👤 ${b.worker}（${b.pname}）\n${b.s}〜${b.e}${cf.length ? `\n⚠ 重なり：${cf.slice(0, 6).join("・")}${cf.length > 6 ? ` ほか${cf.length - 6}` : ""}` : ""}${b.mnet ? "\nエムネットの担当（日程は工程と同じ）。ダブルクリックで作業者の予定にできます（管理者）" : ""}\n押すとこの人だけ目立たせる`}
+              className={`absolute flex items-center overflow-hidden rounded px-1 text-left text-xs leading-none whitespace-nowrap ${cf.length ? "border-2 border-danger" : "border"} ${cls} ${dim ? "opacity-30" : ""} ${lit ? "z-10 font-bold" : ""} ${dragging ? "z-10 opacity-80 shadow-lg" : ""} ${can ? "cursor-grab select-none" : "cursor-pointer"}`}
               style={{ top: TOP + pH + k * W_LANE, left, width: Math.max(w, DAY_W), height: BAR_H / 2 }}
             >
+              {cf.length > 0 && <b className={`mr-0.5 ${lit ? "" : "text-danger"}`}>重</b>}
               <b className="mr-1">{b.worker}</b>
               {b.pname}
               {can && <span data-edge="start" aria-hidden className="absolute top-0 bottom-0 left-0 w-2 cursor-ew-resize" />}
