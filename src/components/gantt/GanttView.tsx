@@ -59,7 +59,7 @@ type Change = { pid: string; s: string; e: string; base: { s: string; e: string 
 type Step = { label: string; changes: Change[] };
 const flip = (cs: Change[]): Change[] => cs.map((c) => ({ pid: c.pid, s: c.base.s, e: c.base.e, base: { s: c.s, e: c.e } }));
 /** マウスで引っぱっている途中の様子（mode：move＝棒ごと／end＝納期だけ） */
-type Drag = { pid: string; ids: string[]; mode: "move" | "end"; x0: number; k: number; moved: boolean; cx: number; cy: number; minK: number };
+type Drag = { pid: string; ids: string[]; mode: "move" | "end" | "start"; x0: number; k: number; moved: boolean; cx: number; cy: number; minK: number; maxK: number };
 
 /** 予定の文字（YYYY/MM/DD か YYYY/MM/DD HH:MM）を、時刻はそのままで n 日ずらす（work なら土日・休日を数えない） */
 function shiftDate(d: string, n: number, work: boolean, isOff: (d: string) => boolean): string {
@@ -478,12 +478,12 @@ export default function GanttView() {
       const list = d.ids.map((id) => byPid.get(id)).filter((x): x is Hit => !!x);
       // 引っぱった棒はカレンダーの日数で動かす。一緒に動く前後の工程は、納期の動きを（休日を数えないなら稼働日に直して）ずらす
       const { changes, word } = planMany(
-        list.map((x) => ({ ...x, ns: d.mode === "move" ? shiftDate(x.p.plan_start, d.k, false, isOff) : x.p.plan_start, ne: shiftDate(x.p.due, d.k, false, isOff) })),
+        list.map((x) => ({ ...x, ns: d.mode === "end" ? x.p.plan_start : shiftDate(x.p.plan_start, d.k, false, isOff), ne: d.mode === "start" ? x.p.due : shiftDate(x.p.due, d.k, false, isOff) })),
         opt,
         isOff
       );
       const one = list.length === 1 ? `${list[0].it.mgmt_no} ${list[0].p.name}` : `${list.length}本まとめて`;
-      await sendPlan(changes, `予定の変更 ${one}${word}（引っぱって${d.mode === "end" ? "納期を" : ""}${d.k > 0 ? "+" : ""}${d.k}日）`);
+      await sendPlan(changes, `予定の変更 ${one}${word}（引っぱって${d.mode === "end" ? "納期を" : d.mode === "start" ? "開始予定を" : ""}${d.k > 0 ? "+" : ""}${d.k}日）`);
     },
     [byPid, isOff, sendPlan, opt]
   );
@@ -492,19 +492,23 @@ export default function GanttView() {
   const startDrag = (p: BoardProc, ev: React.PointerEvent<HTMLElement>) => {
     if (ev.pointerType !== "mouse" || ev.button !== 0 || busy) return;
     ev.preventDefault();
-    const mode = (ev.target as HTMLElement).dataset.edge ? "end" : "move";
+    // 右の端＝納期だけ、左の端＝開始予定だけ（2026-12-15 川﨑部長）、それ以外＝棒ごと
+    const edge = (ev.target as HTMLElement).dataset.edge;
+    const mode: Drag["mode"] = edge === "start" ? "start" : edge ? "end" : "move";
     const ids = sel.has(p.id) ? [...sel] : [p.id];
-    // 納期だけ動かすとき、開始予定より前にはしない（いちばん短い棒に合わせる）
-    const minK =
-      mode === "end"
-        ? -Math.min(
+    // 納期だけ動かすとき開始予定より前にはしない／開始予定だけ動かすとき納期より後にはしない（いちばん短い棒に合わせる）
+    const span =
+      mode === "move"
+        ? Infinity
+        : Math.min(
             ...ids.map((id) => {
               const x = byPid.get(id)?.p;
               return x && x.plan_start && x.due ? Math.max(0, diffDays(x.plan_start.slice(0, 10), x.due.slice(0, 10))) : 0;
             })
-          )
-        : -Infinity;
-    const first: Drag = { pid: p.id, ids, mode, x0: ev.clientX, k: 0, moved: false, cx: ev.clientX, cy: ev.clientY, minK };
+          );
+    const minK = mode === "end" ? -span : -Infinity;
+    const maxK = mode === "start" ? span : Infinity;
+    const first: Drag = { pid: p.id, ids, mode, x0: ev.clientX, k: 0, moved: false, cx: ev.clientX, cy: ev.clientY, minK, maxK };
     dragRef.current = first;
     setDrag(first);
     // つかんだその場で、画面のどこでマウスを動かしても追う（すばやく動かしても取りこぼさない）
@@ -513,7 +517,7 @@ export default function GanttView() {
       if (!d) return;
       const dx = e.clientX - d.x0;
       const moved = d.moved || Math.abs(dx) > 4;
-      const nd = { ...d, moved, k: moved ? Math.max(Math.round(dx / DAY_W), d.minK) : 0, cx: e.clientX, cy: e.clientY };
+      const nd = { ...d, moved, k: moved ? Math.min(Math.max(Math.round(dx / DAY_W), d.minK), d.maxK) : 0, cx: e.clientX, cy: e.clientY };
       dragRef.current = nd;
       setDrag(nd);
     };
@@ -969,7 +973,7 @@ export default function GanttView() {
       {drag?.moved && (
         <div role="status" className="pointer-events-none fixed z-50 rounded border border-accent bg-white px-2 py-1 text-base font-bold shadow" style={{ left: drag.cx + 12, top: drag.cy + 14 }}>
           {drag.ids.length > 1 ? `${drag.ids.length}本まとめて ` : ""}
-          {drag.mode === "end" ? "納期を" : ""}
+          {drag.mode === "end" ? "納期を" : drag.mode === "start" ? "開始予定を" : ""}
           {drag.k > 0 ? "+" : ""}
           {drag.k}日{drag.k === 0 ? "（動かさない）" : ""}
         </div>
@@ -1284,6 +1288,10 @@ function GRow({
           const dragging = !!drag?.moved && drag.ids.includes(p.id);
           if (dragging && drag.mode === "move") left += drag.k * DAY_W;
           if (dragging && drag.mode === "end") w += drag.k * DAY_W;
+          if (dragging && drag.mode === "start") {
+            left += drag.k * DAY_W;
+            w -= drag.k * DAY_W;
+          }
           return (
             <button
               key={p.id}
@@ -1300,6 +1308,7 @@ function GRow({
               {st && <span className="mr-1">{st}</span>}
               {p.in_out === "外注" && <span className="mr-1">外注</span>}
               {p.name}
+              {admin && <span data-edge="start" aria-hidden className="absolute top-0 bottom-0 left-0 w-2 cursor-ew-resize" />}
               {admin && <span data-edge="1" aria-hidden className="absolute top-0 right-0 bottom-0 w-2 cursor-ew-resize" />}
             </button>
           );
