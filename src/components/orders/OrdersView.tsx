@@ -299,7 +299,7 @@ export default function OrdersView() {
             {rows.map((r) => (
               <tr key={r.it.id} className="border-b border-line">
                 <td className="whitespace-nowrap px-2 py-1 font-bold">
-                  <Link href={`/board?q=${encodeURIComponent(r.it.mgmt_no)}`} className="text-accent underline">
+                  <Link href={`/board?q=${encodeURIComponent(r.it.mgmt_no)}&st=all`} className="text-accent underline">
                     {r.it.mgmt_no}
                   </Link>
                 </td>

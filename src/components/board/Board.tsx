@@ -102,7 +102,10 @@ function filtersToQuery(f: Filters): string {
   const s = p.toString();
   return s ? `?${s}` : "";
 }
-/** URLに絞り方が入っていれば読む（無ければ null）。受注一覧から ?q=管理番号 だけで来たときは「すべて」から探す（前と同じ） */
+/**
+ * URLに絞り方が入っていれば読む（無ければ null）。st が無ければ「納品未だ」（2026-12-15 川﨑部長「開いたときは納品未だを初めに」）。
+ * 前は ?q= だけのとき「すべて」にしていたが、さがした後に読み直すと「すべて」に変わってしまうのでやめた。受注一覧からは &st=all を付けて来る。
+ */
 function filtersFromQuery(search: string): Filters | null {
   const p = new URLSearchParams(search);
   const keys = ["q", "st", "late", "hidden", "cust", "due", "from", "to", "mc"];
@@ -111,7 +114,7 @@ function filtersFromQuery(search: string): Filters | null {
   const due = (p.get("due") || "") as Due;
   return {
     q: p.get("q") || "",
-    status: st === "open" || st === "done" || st === "all" ? st : p.has("q") ? "all" : "open",
+    status: st === "open" || st === "done" || st === "all" ? st : "open",
     late: p.get("late") === "1",
     hidden: p.get("hidden") === "1",
     cust: p.get("cust") || "",
@@ -151,7 +154,8 @@ export default function BoardView() {
   // URLに絞り方が入っていればそれを使う（ブックマーク・送られたURL・受注一覧の ?q=管理番号）。無ければ端末が覚えた絞り方
   const [f, setFilters] = useState<Filters>(() => {
     if (typeof window === "undefined") return EMPTY;
-    return filtersFromQuery(window.location.search) ?? { ...EMPTY, ...loadFilters() };
+    // 端末が覚えた絞り方でも、納品未だ・済み・全部 は覚えず「納品未だ」から始める（2026-12-15 川﨑部長）
+    return filtersFromQuery(window.location.search) ?? { ...EMPTY, ...loadFilters(), status: "open" };
   });
   const [limit, setLimit] = useState(PAGE);
   // 今の絞り方をいつもURLに映す（画面を読み直さずに書き換える）

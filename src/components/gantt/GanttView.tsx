@@ -563,7 +563,12 @@ export default function GanttView() {
     if (!board) return [];
     const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
     const end = days[days.length - 1];
-    const byDue = (a: BoardItem, b: BoardItem) => (a.final_due || "9999").localeCompare(b.final_due || "9999");
+    // 並び順は工程一覧と同じ：最終納期の近い順（納期なしは下）→ 同じ日は管理番号の順（2026-12-15 川﨑部長）
+    const byDue = (a: BoardItem, b: BoardItem) => {
+      const da = a.final_due || "9999";
+      const dbb = b.final_due || "9999";
+      return da < dbb ? -1 : da > dbb ? 1 : a.mgmt_no.localeCompare(b.mgmt_no, "ja");
+    };
     const live = board.items
       .filter((it) => it.hidden !== "1" && it.case_hidden !== "1" && !isItemDone(it.kubun, it.procs))
       .filter((it) => {
