@@ -1,0 +1,7 @@
+# リバテック側へデプロイ（npm run deploy）してよい手伝いの人の git のメールアドレス。1行に1つ。
+# 持ち主（owners.txt）は書かなくても出せる。scripts/deploy-rvatec.cjs がこの名簿を見る。
+# helpers.txt と分けている理由：helpers.txt の川口さんはカワ側だけの担当。helpers.txt をそのまま使うと、川口さんもリバへ出せてしまう。
+# 2026-12-16〜 全アプリ共通（平田さん決定）：リバの人はリバ側の本番とリバのデータベース（足す・直す）まで。記録・表・データベースは消さない。
+kawasaki-yu@rvatec.com
+tanida@rvatec.com
+terasaki@rvatec.com
