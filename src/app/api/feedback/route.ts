@@ -135,7 +135,7 @@ export async function GET(req: Request) {
     if (!Number.isInteger(n) || n <= 0) return new Response("Not Found", { status: 404 });
     let img: Response;
     try {
-      img = await callRelay(e, `/api/shot/${n}`, { method: "GET" });
+      img = await callRelay(e, `/api/shot/${n}?appKey=${encodeURIComponent(e.FEEDBACK_APP_KEY ?? "")}`, { method: "GET" });
     } catch {
       return new Response("Bad Gateway", { status: 502 });
     }
