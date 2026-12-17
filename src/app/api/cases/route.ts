@@ -35,13 +35,24 @@ export async function POST(req: Request) {
   const db = await getDb();
   try {
     if (b.kind === "save") {
-      const items = (Array.isArray(b.items) ? b.items.slice(0, 200) : []).map((x) => {
+      // 200件を超えたら黙って切らずに断る（切ると、保存のときに201件目から後が「消した」扱いになっていた・2026-12-16 全アプリ点検）
+      const rawItems = Array.isArray(b.items) ? b.items : [];
+      const tooMany =
+        rawItems.length > 200 ||
+        rawItems.some((x) => {
+          const pr = ((x ?? {}) as Record<string, unknown>).procs;
+          return Array.isArray(pr) && pr.length > 200;
+        });
+      if (tooMany) {
+        return Response.json({ error: "1つの案件に入れられる品目・1品目の工程は200件までです。案件を分けてください。" }, { status: 400 });
+      }
+      const items = rawItems.map((x) => {
         const o = (x ?? {}) as Record<string, unknown>;
         return {
           id: str(o.id, 80),
           isNew: o.isNew === true,
           f: fields(o.f, EDIT_I),
-          procs: (Array.isArray(o.procs) ? o.procs.slice(0, 200) : []).map((y) => {
+          procs: (Array.isArray(o.procs) ? o.procs : []).map((y) => {
             const p = (y ?? {}) as Record<string, unknown>;
             return { id: str(p.id, 80), isNew: p.isNew === true, f: fields(p.f, EDIT_P) };
           }),
